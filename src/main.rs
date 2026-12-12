@@ -392,8 +392,7 @@ fn format_power_on_duration(time: PowerOnTime) -> String {
 }
 
 fn format_power_on_time(time: PowerOnTime) -> String {
-    let total_months =
-        (time.total_millis as f64 / 1_000.0 / 86_400.0 / 30.436875).floor() as u64;
+    let total_months = (time.total_millis as f64 / 1_000.0 / 86_400.0 / 30.436875).floor() as u64;
     let years = total_months / 12;
     let months = total_months % 12;
     match (years, months) {
@@ -1598,10 +1597,7 @@ mod tests {
     fn parses_synology_duration_with_fractional_seconds() {
         let time = parse_power_on_time("6612h+29m+41.521s").unwrap();
         assert_eq!(time.total_millis, 23_804_981_521);
-        assert_eq!(
-            format_power_on_duration(time),
-            "6612 ч 29 мин 41,521 с"
-        );
+        assert_eq!(format_power_on_duration(time), "6612 ч 29 мин 41,521 с");
     }
 
     #[test]
