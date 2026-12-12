@@ -196,57 +196,25 @@ enum DsmMessage {
     Finished(Result<Vec<DsmDiskView>, String>),
 }
 
-fn find_disk_identity(value: &serde_json::Value) -> Option<(String, String)> {
-    match value {
-        serde_json::Value::Object(fields) => {
-            let device = fields.values().find_map(|item| {
-                item.as_str()
-                    .filter(|v| v.starts_with("/dev/"))
-                    .map(str::to_string)
-            });
-            if let Some(device) = device {
-                let model = fields
-                    .iter()
-                    .find_map(|(key, item)| {
-                        let key = key.to_ascii_lowercase();
-                        if ["model", "model_name", "disk_model", "product"].contains(&key.as_str())
-                        {
-                            item.as_str()
-                                .map(str::trim)
-                                .filter(|v| !v.is_empty())
-                                .map(str::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "Модель не определена".into());
-                return Some((device, model));
-            }
-            None
-        }
-        _ => None,
-    }
-}
 
-fn collect_disk_identities(value: &serde_json::Value, found: &mut Vec<(String, String)>) {
+fn find_scalar_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     match value {
-        serde_json::Value::Object(fields) => {
-            if let Some(identity) = find_disk_identity(value) {
-                if !found.iter().any(|(path, _)| path == &identity.0) {
-                    found.push(identity);
-                }
-            } else {
-                for child in fields.values() {
-                    collect_disk_identities(child, found);
+        serde_json::Value::Object(map) => {
+            for key in keys {
+                match map.get(*key) {
+                    Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+                        return Some(text.trim().to_string());
+                    }
+                    Some(serde_json::Value::Number(number)) => return Some(number.to_string()),
+                    _ => {}
                 }
             }
+            map.values().find_map(|child| find_scalar_field(child, keys))
         }
         serde_json::Value::Array(items) => {
-            for child in items {
-                collect_disk_identities(child, found);
-            }
+            items.iter().find_map(|child| find_scalar_field(child, keys))
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -276,36 +244,53 @@ fn format_power_on_time(hours: u64) -> String {
     }
 }
 
+
 fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let client = dsm::DsmClient::connect(&config)?;
     let storage = client.load_storage_info()?;
-    let mut identities = Vec::new();
-    collect_disk_identities(&storage, &mut identities);
-    if identities.is_empty() {
-        return Err("DSM не вернула пути и модели дисков в load_info.".into());
-    }
+    let disks = storage
+        .get("disks")
+        .or_else(|| storage.get("data").and_then(|value| value.get("disks")))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "DSM не вернула список дисков в load_info.".to_string())?;
+
     let mut result = Vec::new();
-    for (device, model) in identities {
+    for disk_info in disks {
+        let Some(device) = find_device_path(disk_info) else {
+            continue;
+        };
+        let model = friendly_disk_name(&disk_model(disk_info, &device));
+        let capacity = find_scalar_field(
+            disk_info,
+            &["capacity", "size", "disk_size", "size_total", "total_size", "disk_size_bytes"],
+        );
+
         let attributes = client.get_smart_info(&device)?;
         let temperature = attributes
             .iter()
-            .find(|a| {
-                a.name.eq_ignore_ascii_case("Temperature_Celsius")
-                    || a.name.eq_ignore_ascii_case("Temperature")
+            .find(|attribute| {
+                attribute.name.eq_ignore_ascii_case("Temperature_Celsius")
+                    || attribute.name.eq_ignore_ascii_case("Temperature")
             })
-            .and_then(|a| a.raw.parse::<i64>().ok())
-            .map(|v| v.to_string());
+            .and_then(|attribute| attribute.raw.parse::<i64>().ok())
+            .map(|value| value.to_string());
         let power_on_hours = attributes
             .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("Power_On_Hours"))
-            .and_then(|a| a.raw.parse::<u64>().ok());
+            .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
+            .and_then(|attribute| attribute.raw.parse::<u64>().ok());
+
         result.push(DsmDiskView {
             device,
-            model: friendly_disk_name(&model),
+            model,
+            capacity,
             temperature,
             power_on_hours,
             attributes,
         });
+    }
+
+    if result.is_empty() {
+        return Err("В ответе DSM не удалось найти ни одного дискового устройства.".into());
     }
     Ok(result)
 }
