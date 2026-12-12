@@ -208,9 +208,9 @@ fn normalize_device_path(value: &str) -> Option<String> {
         || device_name == "."
         || device_name == ".."
         || device_name.contains("..")
-        || !device_name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+        || !device_name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
     {
         return None;
     }
@@ -416,11 +416,9 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
         // не прерывает сбор данных для остальных накопителей.
         let smart_result = match device.as_deref() {
             None => Err("DSM не указала путь этого накопителя.".to_string()),
-            Some(path) if device_counts.get(path).copied().unwrap_or_default() > 1 => {
-                Err(format!(
-                    "DSM вернула повторяющийся путь {path}; нельзя надёжно определить диск."
-                ))
-            }
+            Some(path) if device_counts.get(path).copied().unwrap_or_default() > 1 => Err(format!(
+                "DSM вернула повторяющийся путь {path}; нельзя надёжно определить диск."
+            )),
             Some(path) => client.get_smart_info(path),
         };
 
