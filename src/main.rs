@@ -329,8 +329,71 @@ fn friendly_disk_name(model: &str) -> String {
     }
 }
 
-fn format_power_on_time(hours: u64) -> String {
-    let total_months = (hours as f64 / 24.0 / 30.436875).floor() as u64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PowerOnTime {
+    total_millis: u64,
+}
+
+fn parse_power_on_time(raw: &str) -> Option<PowerOnTime> {
+    let raw = raw.trim();
+
+    // Старые DSM/диски могут возвращать просто целое число часов.
+    if let Ok(hours) = raw.parse::<u64>() {
+        return Some(PowerOnTime {
+            total_millis: hours.checked_mul(3_600_000)?,
+        });
+    }
+
+    // Новые ответы встречаются в виде "6612h+29m+41.521s".
+    let mut total_millis = 0.0_f64;
+    let mut found_component = false;
+
+    for component in raw.split('+') {
+        let component = component.trim();
+        let (number, multiplier) = match component.chars().last()? {
+            'h' => (&component[..component.len() - 1], 3_600_000.0),
+            'm' => (&component[..component.len() - 1], 60_000.0),
+            's' => (&component[..component.len() - 1], 1_000.0),
+            _ => return None,
+        };
+        let value = number.parse::<f64>().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        total_millis += value * multiplier;
+        found_component = true;
+    }
+
+    if !found_component || !total_millis.is_finite() || total_millis > u64::MAX as f64 {
+        return None;
+    }
+
+    Some(PowerOnTime {
+        total_millis: total_millis.round() as u64,
+    })
+}
+
+fn format_power_on_duration(time: PowerOnTime) -> String {
+    let hours = time.total_millis / 3_600_000;
+    let minutes = (time.total_millis % 3_600_000) / 60_000;
+    let seconds_millis = (time.total_millis % 60_000) as u32;
+    let seconds = seconds_millis / 1_000;
+    let millis = seconds_millis % 1_000;
+
+    if minutes == 0 && seconds == 0 && millis == 0 {
+        format!("{hours} ч")
+    } else if millis == 0 && seconds == 0 {
+        format!("{hours} ч {minutes} мин")
+    } else if millis == 0 {
+        format!("{hours} ч {minutes} мин {seconds} с")
+    } else {
+        format!("{hours} ч {minutes} мин {seconds},{millis:03} с")
+    }
+}
+
+fn format_power_on_time(time: PowerOnTime) -> String {
+    let total_months =
+        (time.total_millis as f64 / 1_000.0 / 86_400.0 / 30.436875).floor() as u64;
     let years = total_months / 12;
     let months = total_months % 12;
     match (years, months) {
@@ -415,7 +478,7 @@ fn evaluate_smart_health(
 
 fn read_power_on_hours(
     attributes: &[dsm::SmartAttribute],
-) -> (Option<u64>, Option<String>, Option<String>) {
+) -> (Option<PowerOnTime>, Option<String>, Option<String>) {
     let Some(attribute) = attributes
         .iter()
         .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
@@ -428,14 +491,12 @@ fn read_power_on_hours(
     };
 
     let raw = attribute.raw.trim().to_string();
-    match raw.parse::<u64>() {
-        Ok(hours) => (Some(hours), Some(raw), None),
-        Err(_) => (
+    match parse_power_on_time(&raw) {
+        Some(time) => (Some(time), Some(raw), None),
+        None => (
             None,
             Some(raw.clone()),
-            Some(format!(
-                "DSM вернула Power_On_Hours в неожиданном формате: {raw}"
-            )),
+            Some(format!("Не удалось разобрать Power_On_Hours: {raw}")),
         ),
     }
 }
@@ -951,10 +1012,10 @@ impl SynoGuardApp {
                                 .unwrap_or_else(|| "—".into()),
                         );
                         ui.vertical(|ui| {
-                            if let Some(hours) = disk.power_on_hours {
-                                ui.label(format!("{hours} ч"));
+                            if let Some(time) = disk.power_on_hours {
+                                ui.label(format_power_on_duration(time));
                                 ui.label(
-                                    egui::RichText::new(format_power_on_time(hours))
+                                    egui::RichText::new(format_power_on_time(time))
                                         .small()
                                         .color(egui::Color32::GRAY),
                                 );
@@ -1525,12 +1586,36 @@ mod tests {
 
         assert_eq!(
             read_power_on_hours(std::slice::from_ref(&first)).0,
-            Some(12345)
+            parse_power_on_time("12345")
         );
         assert_eq!(
             read_power_on_hours(std::slice::from_ref(&second)).0,
-            Some(67890)
+            parse_power_on_time("67890")
         );
+    }
+
+    #[test]
+    fn parses_synology_duration_with_fractional_seconds() {
+        let time = parse_power_on_time("6612h+29m+41.521s").unwrap();
+        assert_eq!(time.total_millis, 23_804_981_521);
+        assert_eq!(
+            format_power_on_duration(time),
+            "6612 ч 29 мин 41,521 с"
+        );
+    }
+
+    #[test]
+    fn keeps_support_for_legacy_integer_hour_values() {
+        let time = parse_power_on_time("12345").unwrap();
+        assert_eq!(time.total_millis, 44_442_000_000);
+        assert_eq!(format_power_on_duration(time), "12345 ч");
+    }
+
+    #[test]
+    fn rejects_invalid_power_on_duration_values() {
+        for raw in ["", "unknown", "6612h+bad", "-1h", "12d"] {
+            assert!(parse_power_on_time(raw).is_none(), "accepted {raw}");
+        }
     }
 
     #[test]
