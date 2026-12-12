@@ -138,9 +138,58 @@ struct LogEntry {
     message: String,
 }
 
+
+#[derive(Debug, Clone)]
+struct DsmDiskView {
+    device: String,
+    temperature: Option<String>,
+    attributes: Vec<dsm::SmartAttribute>,
+}
+
+enum DsmMessage {
+    Finished(Result<Vec<DsmDiskView>, String>),
+}
+
+fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
+    let client = dsm::DsmClient::connect(&config)?;
+    let storage = client.load_storage_info()?;
+    let disks = storage.get("disks")
+        .or_else(|| storage.get("data").and_then(|v| v.get("disks")))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "DSM не вернула список дисков в load_info.".to_string())?;
+
+    let mut paths = Vec::new();
+    for disk in disks {
+        let mut stack = vec![disk];
+        while let Some(value) = stack.pop() {
+            match value {
+                serde_json::Value::String(path) if path.starts_with("/dev/") && !paths.contains(path) => paths.push(path.clone()),
+                serde_json::Value::Array(items) => stack.extend(items),
+                serde_json::Value::Object(items) => stack.extend(items.values()),
+                _ => {}
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err("Не удалось определить пути устройств из ответа DSM.".into());
+    }
+
+    let mut result = Vec::new();
+    for device in paths {
+        let attributes = client.get_smart_info(&device)?;
+        let temperature = attributes.iter()
+            .find(|attribute| attribute.name.eq_ignore_ascii_case("Temperature_Celsius")
+                || attribute.name.eq_ignore_ascii_case("Temperature"))
+            .map(|attribute| attribute.raw.clone());
+        result.push(DsmDiskView { device, temperature, attributes });
+    }
+    Ok(result)
+}
+
 enum MonitorMessage {
     Status(NodeView),
     Event(LogEntry),
+    Dsm(DsmMessage),
 }
 
 fn probe(node: &Node, timeout: Duration) -> (bool, Option<u128>, Option<String>) {
@@ -237,6 +286,13 @@ struct SynoGuardApp {
     error: Option<String>,
     notice: Option<String>,
     transition_started: Instant,
+    dsm_url_input: String,
+    dsm_username_input: String,
+    dsm_password_input: String,
+    dsm_tx: Sender<DsmMessage>,
+    dsm_rx: Receiver<DsmMessage>,
+    dsm_busy: bool,
+    dsm_disks: Vec<DsmDiskView>,
 }
 
 impl SynoGuardApp {
@@ -252,6 +308,7 @@ impl SynoGuardApp {
             Err(_) => Config::default(),
         };
         let config_tx = start_monitor(config.clone(), tx);
+        let (dsm_tx, dsm_rx) = mpsc::channel();
         Self {
             interval_input: config.interval_seconds.to_string(),
             timeout_input: config.timeout_seconds.to_string(),
@@ -268,6 +325,13 @@ impl SynoGuardApp {
             error,
             notice: None,
             transition_started: Instant::now(),
+            dsm_url_input: "http://192.168.31.90:5000".into(),
+            dsm_username_input: String::new(),
+            dsm_password_input: String::new(),
+            dsm_tx,
+            dsm_rx,
+            dsm_busy: false,
+            dsm_disks: Vec::new(),
         }
     }
 
@@ -296,12 +360,28 @@ impl SynoGuardApp {
     }
 
     fn receive_updates(&mut self) {
+        while let Ok(message) = self.dsm_rx.try_recv() {
+            match message {
+                DsmMessage::Finished(Ok(disks)) => {
+                    self.dsm_disks = disks;
+                    self.dsm_busy = false;
+                    self.error = None;
+                    self.notice = Some(format!("Получены SMART-данные для {} дисков.", self.dsm_disks.len()));
+                }
+                DsmMessage::Finished(Err(error)) => {
+                    self.dsm_busy = false;
+                    self.error = Some(format!("Проверка DSM не выполнена: {error}"));
+                    self.notice = None;
+                }
+            }
+        }
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 MonitorMessage::Status(view) => {
                     self.status.insert(view.address.clone(), view);
                 }
                 MonitorMessage::Event(event) => self.push_event(event),
+                MonitorMessage::Dsm(_) => {},
             }
         }
     }
@@ -452,6 +532,51 @@ impl SynoGuardApp {
             egui::RichText::new("Инфраструктура Synology · состояние узлов и доступность")
                 .color(egui::Color32::GRAY),
         );
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+            ui.label(egui::RichText::new("МОНИТОРИНГ SYNLOGY").strong());
+            ui.horizontal(|ui| {
+                ui.label("DSM");
+                ui.add(egui::TextEdit::singleline(&mut self.dsm_url_input).desired_width(230.0).hint_text("http://192.168.1.10:5000"));
+                ui.label("Пользователь");
+                ui.add(egui::TextEdit::singleline(&mut self.dsm_username_input).desired_width(130.0));
+                ui.label("Пароль");
+                ui.add(egui::TextEdit::singleline(&mut self.dsm_password_input).password(true).desired_width(130.0));
+                let button = egui::Button::new(if self.dsm_busy { "Проверяем…" } else { "Проверить NAS" });
+                if ui.add_enabled(!self.dsm_busy, button).clicked() {
+                    let mut config = dsm::DsmConfig::new(
+                        self.dsm_url_input.trim(),
+                        self.dsm_username_input.trim(),
+                        self.dsm_password_input.as_str()
+                    );
+                    config.timeout = Duration::from_secs(20);
+                    let tx = self.dsm_tx.clone();
+                    self.dsm_busy = true;
+                    self.error = None;
+                    self.notice = Some("Подключаемся к DSM и читаем SMART…".into());
+                    thread::spawn(move || {
+                        let result = collect_dsm(config);
+                        let _ = tx.send(DsmMessage::Finished(result));
+                    });
+                }
+            });
+            ui.label(egui::RichText::new("Пароль используется только для подключения и не сохраняется в конфигурации.").small().color(egui::Color32::GRAY));
+        });
+        if !self.dsm_disks.is_empty() {
+            ui.add_space(8.0);
+            ui.heading("Диски и SMART");
+            egui::Grid::new("dsm_smart_grid").striped(true).show(ui, |ui| {
+                ui.strong("Устройство"); ui.strong("Температура"); ui.strong("Переназначенные"); ui.strong("Ожидающие"); ui.end_row();
+                for disk in &self.dsm_disks {
+                    let raw = |name: &str| disk.attributes.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.raw.as_str()).unwrap_or("—");
+                    ui.monospace(&disk.device);
+                    ui.label(disk.temperature.as_deref().map(|v| format!("{v} °C")).unwrap_or_else(|| "—".into()));
+                    ui.label(raw("Reallocated_Sector_Ct"));
+                    ui.label(raw("Current_Pending_Sector"));
+                    ui.end_row();
+                }
+            });
+        }
         ui.add_space(14.0);
         let online_count = self
             .config
