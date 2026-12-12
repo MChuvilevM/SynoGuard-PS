@@ -152,12 +152,17 @@ fn find_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String>
         serde_json::Value::Object(map) => {
             for key in keys {
                 if let Some(value) = map.get(*key).and_then(serde_json::Value::as_str) {
-                    if !value.trim().is_empty() { return Some(value.to_string()); }
+                    if !value.trim().is_empty() {
+                        return Some(value.to_string());
+                    }
                 }
             }
-            map.values().find_map(|child| find_string_field(child, keys))
+            map.values()
+                .find_map(|child| find_string_field(child, keys))
         }
-        serde_json::Value::Array(items) => items.iter().find_map(|child| find_string_field(child, keys)),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|child| find_string_field(child, keys)),
         _ => None,
     }
 }
@@ -172,9 +177,18 @@ fn find_device_path(value: &serde_json::Value) -> Option<String> {
 }
 
 fn disk_model(value: &serde_json::Value, device: &str) -> String {
-    find_string_field(value, &["model", "model_name", "disk_model", "display_name", "product"])
-        .filter(|model| !model.starts_with("/dev/") && model != device)
-        .unwrap_or_else(|| format!("Накопитель {}", device.rsplit('/').next().unwrap_or(device)))
+    find_string_field(
+        value,
+        &[
+            "model",
+            "model_name",
+            "disk_model",
+            "display_name",
+            "product",
+        ],
+    )
+    .filter(|model| !model.starts_with("/dev/") && model != device)
+    .unwrap_or_else(|| format!("Накопитель {}", device.rsplit('/').next().unwrap_or(device)))
 }
 
 enum DsmMessage {
@@ -214,7 +228,13 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
                     || attribute.name.eq_ignore_ascii_case("Temperature")
             })
             .map(|attribute| attribute.raw.clone());
-        result.push(DsmDiskView { model, device, capacity, temperature, attributes });
+        result.push(DsmDiskView {
+            model,
+            device,
+            capacity,
+            temperature,
+            attributes,
+        });
     }
     Ok(result)
 }
