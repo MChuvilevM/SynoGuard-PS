@@ -139,12 +139,44 @@ struct LogEntry {
 }
 
 #[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmartHealth {
+    Healthy,
+    Warning,
+    Critical,
+    Unsupported,
+    Unknown,
+}
+
+impl SmartHealth {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "В норме",
+            Self::Warning => "Внимание",
+            Self::Critical => "Критично",
+            Self::Unsupported => "Не поддерживается",
+            Self::Unknown => "Нет данных",
+        }
+    }
+
+    fn color(self) -> egui::Color32 {
+        match self {
+            Self::Healthy => egui::Color32::from_rgb(46, 160, 95),
+            Self::Warning => egui::Color32::from_rgb(210, 145, 35),
+            Self::Critical => egui::Color32::from_rgb(210, 65, 65),
+            Self::Unsupported | Self::Unknown => egui::Color32::GRAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct DsmDiskView {
     model: String,
     device: String,
     capacity: Option<String>,
     temperature: Option<String>,
     power_on_hours: Option<u64>,
+    smart_health: SmartHealth,
     attributes: Vec<dsm::SmartAttribute>,
 }
 
@@ -244,6 +276,74 @@ fn format_power_on_time(hours: u64) -> String {
     }
 }
 
+fn evaluate_smart_health(
+    disk_info: &serde_json::Value,
+    attributes: &[dsm::SmartAttribute],
+) -> SmartHealth {
+    // Non-zero pending or uncorrectable sectors are serious warning signs.
+    for name in ["Current_Pending_Sector", "Offline_Uncorrectable"] {
+        if attributes
+            .iter()
+            .find(|attribute| attribute.name.eq_ignore_ascii_case(name))
+            .and_then(|attribute| attribute.raw.parse::<u64>().ok())
+            .is_some_and(|value| value > 0)
+        {
+            return SmartHealth::Critical;
+        }
+    }
+
+    // Reallocated sectors are worth flagging, even when the drive is still online.
+    if attributes
+        .iter()
+        .find(|attribute| attribute.name.eq_ignore_ascii_case("Reallocated_Sector_Ct"))
+        .and_then(|attribute| attribute.raw.parse::<u64>().ok())
+        .is_some_and(|value| value > 0)
+    {
+        return SmartHealth::Warning;
+    }
+
+    // A normalized SMART value at or below its threshold is a failure condition.
+    for attribute in attributes {
+        let current = attribute.current.parse::<u64>().ok();
+        let threshold = attribute.threshold.parse::<u64>().ok();
+        if matches!((current, threshold), (Some(value), Some(limit)) if limit > 0 && value <= limit) {
+            return SmartHealth::Critical;
+        }
+        if !attribute.status.trim().is_empty()
+            && !attribute.status.eq_ignore_ascii_case("OK")
+            && !attribute.status.eq_ignore_ascii_case("normal")
+        {
+            return SmartHealth::Warning;
+        }
+    }
+
+    if let Some(status) = find_string_field(disk_info, &["smart_status"]) {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "normal" | "healthy" | "ok" => return SmartHealth::Healthy,
+            "warning" | "warn" => return SmartHealth::Warning,
+            "critical" | "failed" | "failure" | "abnormal" | "bad" => {
+                return SmartHealth::Critical;
+            }
+            "unsupported" | "not_supported" | "not support" => {
+                return SmartHealth::Unsupported;
+            }
+            _ => {}
+        }
+    }
+
+    if attributes.is_empty() {
+        SmartHealth::Unknown
+    } else if attributes.iter().all(|attribute| {
+        attribute.status.is_empty()
+            || attribute.status.eq_ignore_ascii_case("OK")
+            || attribute.status.eq_ignore_ascii_case("normal")
+    }) {
+        SmartHealth::Healthy
+    } else {
+        SmartHealth::Warning
+    }
+}
+
 fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let client = dsm::DsmClient::connect(&config)?;
     let storage = client.load_storage_info()?;
@@ -284,6 +384,7 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
             .and_then(|attribute| attribute.raw.parse::<u64>().ok());
+        let smart_health = evaluate_smart_health(disk_info, &attributes);
 
         result.push(DsmDiskView {
             device,
@@ -291,6 +392,7 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             capacity,
             temperature,
             power_on_hours,
+            smart_health,
             attributes,
         });
     }
@@ -687,6 +789,7 @@ impl SynoGuardApp {
                 .striped(true)
                 .show(ui, |ui| {
                     ui.strong("Модель диска");
+                    ui.strong("SMART");
                     ui.strong("Температура");
                     ui.strong("Наработка");
                     ui.strong("Переназначенные");
@@ -701,6 +804,11 @@ impl SynoGuardApp {
                                 .unwrap_or("—")
                         };
                         ui.label(egui::RichText::new(&disk.model).strong());
+                        ui.label(
+                            egui::RichText::new(disk.smart_health.label())
+                                .strong()
+                                .color(disk.smart_health.color()),
+                        );
                         ui.label(
                             disk.temperature
                                 .as_deref()
