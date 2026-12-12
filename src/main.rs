@@ -850,28 +850,32 @@ impl eframe::App for SynoGuardApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let elapsed = self.transition_started.elapsed();
-            let progress = (elapsed.as_secs_f32() / 0.18).clamp(0.0, 1.0);
-            if progress < 1.0 {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(1180.0);
-                ui.add_space(12.0 + (1.0 - progress) * 10.0);
-                if let Some(err) = self.error.clone() {
-                    ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
-                    ui.add_space(8.0);
-                }
-                if let Some(message) = self.notice.clone() {
-                    ui.colored_label(egui::Color32::from_rgb(0, 190, 130), message);
-                    ui.add_space(8.0);
-                }
-                match self.page {
-                    Page::Dashboard => self.dashboard(ui),
-                    Page::Servers => self.servers(ui),
-                    Page::Events => self.event_log(ui),
-                }
-            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let elapsed = self.transition_started.elapsed();
+                    let progress = (elapsed.as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                    if progress < 1.0 {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(1180.0);
+                        ui.add_space(12.0 + (1.0 - progress) * 10.0);
+                        if let Some(err) = self.error.clone() {
+                            ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
+                            ui.add_space(8.0);
+                        }
+                        if let Some(message) = self.notice.clone() {
+                            ui.colored_label(egui::Color32::from_rgb(0, 190, 130), message);
+                            ui.add_space(8.0);
+                        }
+                        match self.page {
+                            Page::Dashboard => self.dashboard(ui),
+                            Page::Servers => self.servers(ui),
+                            Page::Events => self.event_log(ui),
+                        }
+                    });
+                });
         });
     }
 }
