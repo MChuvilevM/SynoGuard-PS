@@ -510,13 +510,25 @@ impl SynoGuardApp {
                         } else {
                             egui::Color32::from_rgb(28, 43, 60)
                         };
-                        ui.label(egui::RichText::new(value).size(32.0).strong().color(value_color));
+                        ui.label(
+                            egui::RichText::new(value)
+                                .size(32.0)
+                                .strong()
+                                .color(value_color),
+                        );
                     });
             }
         });
         ui.horizontal(|ui| {
             if ui
-                .add_sized([230.0, 48.0], egui::Button::new(egui::RichText::new("Экспорт для 1С · JSON").size(15.0).strong()))
+                .add_sized(
+                    [230.0, 48.0],
+                    egui::Button::new(
+                        egui::RichText::new("Экспорт для 1С · JSON")
+                            .size(15.0)
+                            .strong(),
+                    ),
+                )
                 .clicked()
             {
                 let nodes: Vec<_> = self
