@@ -202,6 +202,31 @@ fn find_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String>
     }
 }
 
+fn is_known_disk_identifier(name: &str) -> bool {
+    let digits = |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit());
+
+    if let Some(suffix) = name.strip_prefix("sata") {
+        return digits(suffix);
+    }
+    if let Some(suffix) = name.strip_prefix("sd") {
+        let letters = suffix.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        return letters > 0
+            && suffix.chars().skip(letters).all(|c| c.is_ascii_digit());
+    }
+    if let Some(suffix) = name.strip_prefix("nvme") {
+        if let Some((controller, namespace)) = suffix.split_once('n') {
+            let namespace = namespace.strip_suffix('p').unwrap_or(namespace);
+            return digits(controller) && digits(namespace);
+        }
+        return false;
+    }
+    if let Some(suffix) = name.strip_prefix("mmcblk") {
+        return digits(suffix);
+    }
+
+    false
+}
+
 fn normalize_device_path(value: &str) -> Option<String> {
     let candidate = value.trim();
     let device_name = candidate.strip_prefix("/dev/").unwrap_or(candidate);
@@ -214,6 +239,10 @@ fn normalize_device_path(value: &str) -> Option<String> {
             character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
         })
     {
+        return None;
+    }
+
+    if !candidate.starts_with("/dev/") && !is_known_disk_identifier(device_name) {
         return None;
     }
 
@@ -1442,6 +1471,25 @@ mod tests {
     fn normalizes_a_dsm_disk_id_to_its_device_path() {
         let disk = serde_json::json!({ "id": "sata3" });
         assert_eq!(disk_device_path(&disk).as_deref(), Some("/dev/sata3"));
+    }
+
+    #[test]
+    fn does_not_turn_a_slot_number_into_a_device_path() {
+        let disk = serde_json::json!({ "id": "1" });
+        assert_eq!(disk_device_path(&disk), None);
+    }
+
+    #[test]
+    fn accepts_common_synology_disk_identifiers() {
+        for (id, expected) in [
+            ("sda", "/dev/sda"),
+            ("sdb1", "/dev/sdb1"),
+            ("sata2", "/dev/sata2"),
+            ("nvme0n1", "/dev/nvme0n1"),
+        ] {
+            let disk = serde_json::json!({ "id": id });
+            assert_eq!(disk_device_path(&disk).as_deref(), Some(expected));
+        }
     }
 
     #[test]
