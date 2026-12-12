@@ -221,9 +221,8 @@ fn find_disk_identity(value: &serde_json::Value) -> Option<(String, String)> {
                     .unwrap_or_else(|| "Модель не определена".into());
                 return Some((device, model));
             }
-            fields.values().find_map(find_disk_identity)
+            None
         }
-        serde_json::Value::Array(items) => items.iter().find_map(find_disk_identity),
         _ => None,
     }
 }
