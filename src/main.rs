@@ -521,7 +521,9 @@ fn read_power_on_hours(
             let normalized = attribute
                 .name
                 .to_ascii_lowercase()
-                .replace(['_', '-', ' '], "");
+                .replace('_', "")
+                .replace('-', "")
+                .replace(' ', "");
             matches!(
                 normalized.as_str(),
                 "poweronhours"
