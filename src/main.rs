@@ -140,9 +140,41 @@ struct LogEntry {
 
 #[derive(Debug, Clone)]
 struct DsmDiskView {
+    model: String,
     device: String,
+    capacity: Option<String>,
     temperature: Option<String>,
     attributes: Vec<dsm::SmartAttribute>,
+}
+
+fn find_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in keys {
+                if let Some(value) = map.get(*key).and_then(serde_json::Value::as_str) {
+                    if !value.trim().is_empty() { return Some(value.to_string()); }
+                }
+            }
+            map.values().find_map(|child| find_string_field(child, keys))
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(|child| find_string_field(child, keys)),
+        _ => None,
+    }
+}
+
+fn find_device_path(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(path) if path.starts_with("/dev/") => Some(path.clone()),
+        serde_json::Value::Object(map) => map.values().find_map(find_device_path),
+        serde_json::Value::Array(items) => items.iter().find_map(find_device_path),
+        _ => None,
+    }
+}
+
+fn disk_model(value: &serde_json::Value, device: &str) -> String {
+    find_string_field(value, &["model", "model_name", "disk_model", "display_name", "product"])
+        .filter(|model| !model.starts_with("/dev/") && model != device)
+        .unwrap_or_else(|| format!("Накопитель {}", device.rsplit('/').next().unwrap_or(device)))
 }
 
 enum DsmMessage {
@@ -158,28 +190,22 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "DSM не вернула список дисков в load_info.".to_string())?;
 
-    let mut paths = Vec::new();
+    let mut disk_entries: Vec<(String, String, Option<String>)> = Vec::new();
     for disk in disks {
-        let mut stack = vec![disk];
-        while let Some(value) = stack.pop() {
-            match value {
-                serde_json::Value::String(path)
-                    if path.starts_with("/dev/") && !paths.contains(path) =>
-                {
-                    paths.push(path.clone())
-                }
-                serde_json::Value::Array(items) => stack.extend(items),
-                serde_json::Value::Object(items) => stack.extend(items.values()),
-                _ => {}
+        if let Some(device) = find_device_path(disk) {
+            let model = disk_model(disk, &device);
+            let capacity = find_string_field(disk, &["size", "capacity", "total_size"]);
+            if !disk_entries.iter().any(|entry| entry.0 == device) {
+                disk_entries.push((device, model, capacity));
             }
         }
     }
-    if paths.is_empty() {
-        return Err("Не удалось определить пути устройств из ответа DSM.".into());
+    if disk_entries.is_empty() {
+        return Err("Не удалось определить устройства и их модели из ответа DSM.".into());
     }
 
     let mut result = Vec::new();
-    for device in paths {
+    for (device, model, capacity) in disk_entries {
         let attributes = client.get_smart_info(&device)?;
         let temperature = attributes
             .iter()
@@ -188,11 +214,7 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
                     || attribute.name.eq_ignore_ascii_case("Temperature")
             })
             .map(|attribute| attribute.raw.clone());
-        result.push(DsmDiskView {
-            device,
-            temperature,
-            attributes,
-        });
+        result.push(DsmDiskView { model, device, capacity, temperature, attributes });
     }
     Ok(result)
 }
@@ -582,7 +604,7 @@ impl SynoGuardApp {
             egui::Grid::new("dsm_smart_grid")
                 .striped(true)
                 .show(ui, |ui| {
-                    ui.strong("Устройство");
+                    ui.strong("Накопитель");
                     ui.strong("Температура");
                     ui.strong("Переназначенные");
                     ui.strong("Ожидающие");
