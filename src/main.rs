@@ -175,6 +175,8 @@ struct DsmDiskView {
     capacity: Option<String>,
     temperature: Option<String>,
     power_on_hours: Option<u64>,
+    power_on_hours_raw: Option<String>,
+    power_on_hours_note: Option<String>,
     smart_health: SmartHealth,
     smart_error: Option<String>,
     attributes: Vec<dsm::SmartAttribute>,
@@ -380,6 +382,31 @@ fn evaluate_smart_health(
     }
 }
 
+fn read_power_on_hours(attributes: &[dsm::SmartAttribute]) -> (Option<u64>, Option<String>, Option<String>) {
+    let Some(attribute) = attributes
+        .iter()
+        .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
+    else {
+        return (
+            None,
+            None,
+            Some("В ответе этого диска нет атрибута Power_On_Hours.".into()),
+        );
+    };
+
+    let raw = attribute.raw.trim().to_string();
+    match raw.parse::<u64>() {
+        Ok(hours) => (Some(hours), Some(raw), None),
+        Err(_) => (
+            None,
+            Some(raw.clone()),
+            Some(format!(
+                "DSM вернула Power_On_Hours в неожиданном формате: {raw}"
+            )),
+        ),
+    }
+}
+
 fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let client = dsm::DsmClient::connect(&config)?;
     let storage = client.load_storage_info()?;
@@ -443,10 +470,16 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             })
             .and_then(|attribute| attribute.raw.parse::<i64>().ok())
             .map(|value| value.to_string());
-        let power_on_hours = attributes
-            .iter()
-            .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
-            .and_then(|attribute| attribute.raw.parse::<u64>().ok());
+        let (power_on_hours, power_on_hours_raw, power_on_hours_note) =
+            read_power_on_hours(&attributes);
+
+        tracing::info!(
+            disk = %model,
+            device = device.as_deref().unwrap_or("не определён"),
+            smart_attributes = attributes.len(),
+            power_on_hours_raw = power_on_hours_raw.as_deref().unwrap_or("нет"),
+            "SMART-ответ получен для диска"
+        );
 
         result.push(DsmDiskView {
             device,
@@ -454,6 +487,8 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             capacity,
             temperature,
             power_on_hours,
+            power_on_hours_raw,
+            power_on_hours_note,
             smart_health,
             smart_error,
             attributes,
@@ -889,6 +924,14 @@ impl SynoGuardApp {
                             } else {
                                 ui.label("Нет данных");
                             }
+                            if let Some(raw) = disk.power_on_hours_raw.as_deref() {
+                                ui.label(
+                                    egui::RichText::new(format!("RAW: {raw}"))
+                                        .small()
+                                        .monospace()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            }
                         });
                         ui.label(raw("Reallocated_Sector_Ct"));
                         ui.label(raw("Current_Pending_Sector"));
@@ -908,6 +951,14 @@ impl SynoGuardApp {
                                         .color(egui::Color32::GRAY),
                                 );
                             }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "SMART-атрибутов получено: {}",
+                                    disk.attributes.len()
+                                ))
+                                .small()
+                                .color(egui::Color32::GRAY),
+                            );
                             if let Some(error) = disk.smart_error.as_deref() {
                                 ui.label(
                                     egui::RichText::new(error)
@@ -915,6 +966,40 @@ impl SynoGuardApp {
                                         .color(egui::Color32::from_rgb(210, 145, 35)),
                                 );
                             }
+                            if let Some(note) = disk.power_on_hours_note.as_deref() {
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(210, 145, 35)),
+                                );
+                            }
+                            ui.collapsing(
+                                format!("Показать SMART ({})", disk.attributes.len()),
+                                |ui| {
+                                    if disk.attributes.is_empty() {
+                                        ui.label("DSM не вернула SMART-атрибуты.");
+                                    }
+                                    for attribute in &disk.attributes {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {}",
+                                                    attribute.id, attribute.name
+                                                ))
+                                                .strong(),
+                                            );
+                                            ui.label(format!("RAW: {}", attribute.raw));
+                                            ui.label(format!(
+                                                "Current/Worst/Threshold: {}/{}/{}",
+                                                attribute.current,
+                                                attribute.worst,
+                                                attribute.threshold
+                                            ));
+                                            ui.label(&attribute.status);
+                                        });
+                                    }
+                                },
+                            );
                         });
                         ui.end_row();
                     }
@@ -1364,6 +1449,50 @@ mod tests {
             "metadata": { "device": "/dev/sata1" }
         });
         assert_eq!(disk_device_path(&disk), None);
+    }
+
+    #[test]
+    fn power_on_hours_are_read_from_each_disks_own_smart_response() {
+        let first = dsm::SmartAttribute {
+            id: "9".into(),
+            name: "Power_On_Hours".into(),
+            current: "100".into(),
+            worst: "100".into(),
+            threshold: "0".into(),
+            raw: "12345".into(),
+            status: "OK".into(),
+        };
+        let second = dsm::SmartAttribute {
+            raw: "67890".into(),
+            ..first.clone()
+        };
+
+        assert_eq!(
+            read_power_on_hours(std::slice::from_ref(&first)).0,
+            Some(12345)
+        );
+        assert_eq!(
+            read_power_on_hours(std::slice::from_ref(&second)).0,
+            Some(67890)
+        );
+    }
+
+    #[test]
+    fn missing_power_on_hours_is_reported_instead_of_fabricated() {
+        let attributes = vec![dsm::SmartAttribute {
+            id: "1".into(),
+            name: "Raw_Read_Error_Rate".into(),
+            current: "200".into(),
+            worst: "200".into(),
+            threshold: "51".into(),
+            raw: "0".into(),
+            status: "OK".into(),
+        }];
+
+        let (hours, raw, note) = read_power_on_hours(&attributes);
+        assert_eq!(hours, None);
+        assert_eq!(raw, None);
+        assert!(note.unwrap().contains("Power_On_Hours"));
     }
 
     #[test]
