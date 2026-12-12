@@ -138,7 +138,6 @@ struct LogEntry {
     message: String,
 }
 
-
 #[derive(Debug, Clone)]
 struct DsmDiskView {
     device: String,
@@ -153,7 +152,8 @@ enum DsmMessage {
 fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let client = dsm::DsmClient::connect(&config)?;
     let storage = client.load_storage_info()?;
-    let disks = storage.get("disks")
+    let disks = storage
+        .get("disks")
         .or_else(|| storage.get("data").and_then(|v| v.get("disks")))
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "DSM не вернула список дисков в load_info.".to_string())?;
@@ -163,7 +163,11 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
         let mut stack = vec![disk];
         while let Some(value) = stack.pop() {
             match value {
-                serde_json::Value::String(path) if path.starts_with("/dev/") && !paths.contains(path) => paths.push(path.clone()),
+                serde_json::Value::String(path)
+                    if path.starts_with("/dev/") && !paths.contains(path) =>
+                {
+                    paths.push(path.clone())
+                }
                 serde_json::Value::Array(items) => stack.extend(items),
                 serde_json::Value::Object(items) => stack.extend(items.values()),
                 _ => {}
@@ -177,11 +181,18 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let mut result = Vec::new();
     for device in paths {
         let attributes = client.get_smart_info(&device)?;
-        let temperature = attributes.iter()
-            .find(|attribute| attribute.name.eq_ignore_ascii_case("Temperature_Celsius")
-                || attribute.name.eq_ignore_ascii_case("Temperature"))
+        let temperature = attributes
+            .iter()
+            .find(|attribute| {
+                attribute.name.eq_ignore_ascii_case("Temperature_Celsius")
+                    || attribute.name.eq_ignore_ascii_case("Temperature")
+            })
             .map(|attribute| attribute.raw.clone());
-        result.push(DsmDiskView { device, temperature, attributes });
+        result.push(DsmDiskView {
+            device,
+            temperature,
+            attributes,
+        });
     }
     Ok(result)
 }
@@ -366,7 +377,10 @@ impl SynoGuardApp {
                     self.dsm_disks = disks;
                     self.dsm_busy = false;
                     self.error = None;
-                    self.notice = Some(format!("Получены SMART-данные для {} дисков.", self.dsm_disks.len()));
+                    self.notice = Some(format!(
+                        "Получены SMART-данные для {} дисков.",
+                        self.dsm_disks.len()
+                    ));
                 }
                 DsmMessage::Finished(Err(error)) => {
                     self.dsm_busy = false;
@@ -381,7 +395,7 @@ impl SynoGuardApp {
                     self.status.insert(view.address.clone(), view);
                 }
                 MonitorMessage::Event(event) => self.push_event(event),
-                MonitorMessage::Dsm(_) => {},
+                MonitorMessage::Dsm(_) => {}
             }
         }
     }
@@ -565,17 +579,34 @@ impl SynoGuardApp {
         if !self.dsm_disks.is_empty() {
             ui.add_space(8.0);
             ui.heading("Диски и SMART");
-            egui::Grid::new("dsm_smart_grid").striped(true).show(ui, |ui| {
-                ui.strong("Устройство"); ui.strong("Температура"); ui.strong("Переназначенные"); ui.strong("Ожидающие"); ui.end_row();
-                for disk in &self.dsm_disks {
-                    let raw = |name: &str| disk.attributes.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.raw.as_str()).unwrap_or("—");
-                    ui.monospace(&disk.device);
-                    ui.label(disk.temperature.as_deref().map(|v| format!("{v} °C")).unwrap_or_else(|| "—".into()));
-                    ui.label(raw("Reallocated_Sector_Ct"));
-                    ui.label(raw("Current_Pending_Sector"));
+            egui::Grid::new("dsm_smart_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Устройство");
+                    ui.strong("Температура");
+                    ui.strong("Переназначенные");
+                    ui.strong("Ожидающие");
                     ui.end_row();
-                }
-            });
+                    for disk in &self.dsm_disks {
+                        let raw = |name: &str| {
+                            disk.attributes
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case(name))
+                                .map(|a| a.raw.as_str())
+                                .unwrap_or("—")
+                        };
+                        ui.monospace(&disk.device);
+                        ui.label(
+                            disk.temperature
+                                .as_deref()
+                                .map(|v| format!("{v} °C"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(raw("Reallocated_Sector_Ct"));
+                        ui.label(raw("Current_Pending_Sector"));
+                        ui.end_row();
+                    }
+                });
         }
         ui.add_space(14.0);
         let online_count = self
