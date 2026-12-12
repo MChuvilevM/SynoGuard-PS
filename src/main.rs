@@ -171,11 +171,12 @@ impl SmartHealth {
 #[derive(Debug, Clone)]
 struct DsmDiskView {
     model: String,
-    device: String,
+    device: Option<String>,
     capacity: Option<String>,
     temperature: Option<String>,
     power_on_hours: Option<u64>,
     smart_health: SmartHealth,
+    smart_error: Option<String>,
     attributes: Vec<dsm::SmartAttribute>,
 }
 
@@ -199,16 +200,51 @@ fn find_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String>
     }
 }
 
-fn find_device_path(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(path) if path.starts_with("/dev/") => Some(path.clone()),
-        serde_json::Value::Object(map) => map.values().find_map(find_device_path),
-        serde_json::Value::Array(items) => items.iter().find_map(find_device_path),
-        _ => None,
+fn normalize_device_path(value: &str) -> Option<String> {
+    let candidate = value.trim();
+    let device_name = candidate.strip_prefix("/dev/").unwrap_or(candidate);
+
+    if device_name.is_empty()
+        || device_name == "."
+        || device_name == ".."
+        || device_name.contains("..")
+        || !device_name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+    {
+        return None;
     }
+
+    Some(format!("/dev/{device_name}"))
 }
 
-fn disk_model(value: &serde_json::Value, device: &str) -> String {
+// DSM возвращает отдельную запись для каждого накопителя. Берём путь только
+// из полей этой записи, не ищем первый /dev/... в произвольном вложенном JSON.
+fn disk_device_path(value: &serde_json::Value) -> Option<String> {
+    let fields = value.as_object()?;
+
+    for key in ["device", "dev", "device_path", "disk_path"] {
+        if let Some(path) = fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(normalize_device_path)
+        {
+            return Some(path);
+        }
+    }
+
+    // В некоторых ответах DSM есть только id (например, sata1).
+    fields
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_device_path)
+}
+
+fn disk_model(value: &serde_json::Value, device: Option<&str>) -> String {
+    let fallback = device
+        .map(|path| format!("Накопитель {}", path.rsplit('/').next().unwrap_or(path)))
+        .unwrap_or_else(|| "Накопитель без имени".into());
+
     find_string_field(
         value,
         &[
@@ -219,8 +255,8 @@ fn disk_model(value: &serde_json::Value, device: &str) -> String {
             "product",
         ],
     )
-    .filter(|model| !model.starts_with("/dev/") && model != device)
-    .unwrap_or_else(|| format!("Накопитель {}", device.rsplit('/').next().unwrap_or(device)))
+    .filter(|model| !model.starts_with("/dev/") && Some(model.as_str()) != device)
+    .unwrap_or(fallback)
 }
 
 enum DsmMessage {
@@ -353,12 +389,17 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "DSM не вернула список дисков в load_info.".to_string())?;
 
-    let mut result = Vec::new();
-    for disk_info in disks {
-        let Some(device) = find_device_path(disk_info) else {
-            continue;
-        };
-        let model = friendly_disk_name(&disk_model(disk_info, &device));
+    // Сначала строим карту путей по записям DSM. Повторяющийся путь считаем
+    // неоднозначным и не приписываем SMART ни одной из таких записей.
+    let device_paths: Vec<Option<String>> = disks.iter().map(disk_device_path).collect();
+    let mut device_counts: HashMap<String, usize> = HashMap::new();
+    for device in device_paths.iter().flatten() {
+        *device_counts.entry(device.clone()).or_default() += 1;
+    }
+
+    let mut result = Vec::with_capacity(disks.len());
+    for (disk_info, device) in disks.iter().zip(device_paths) {
+        let model = friendly_disk_name(&disk_model(disk_info, device.as_deref()));
         let capacity = find_scalar_field(
             disk_info,
             &[
@@ -371,7 +412,31 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             ],
         );
 
-        let attributes = client.get_smart_info(&device)?;
+        // Запрашиваем SMART строго по пути текущей записи. Ошибка одного диска
+        // не прерывает сбор данных для остальных накопителей.
+        let smart_result = match device.as_deref() {
+            None => Err("DSM не указала путь этого накопителя.".to_string()),
+            Some(path) if device_counts.get(path).copied().unwrap_or_default() > 1 => {
+                Err(format!(
+                    "DSM вернула повторяющийся путь {path}; нельзя надёжно определить диск."
+                ))
+            }
+            Some(path) => client.get_smart_info(path),
+        };
+
+        let (attributes, smart_health, smart_error) = match smart_result {
+            Ok(attributes) if attributes.is_empty() => (
+                Vec::new(),
+                SmartHealth::Unknown,
+                Some("DSM вернула пустой список SMART-атрибутов.".into()),
+            ),
+            Ok(attributes) => {
+                let health = evaluate_smart_health(disk_info, &attributes);
+                (attributes, health, None)
+            }
+            Err(error) => (Vec::new(), SmartHealth::Unknown, Some(error)),
+        };
+
         let temperature = attributes
             .iter()
             .find(|attribute| {
@@ -384,7 +449,6 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
             .and_then(|attribute| attribute.raw.parse::<u64>().ok());
-        let smart_health = evaluate_smart_health(disk_info, &attributes);
 
         result.push(DsmDiskView {
             device,
@@ -393,6 +457,7 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
             temperature,
             power_on_hours,
             smart_health,
+            smart_error,
             attributes,
         });
     }
@@ -830,12 +895,29 @@ impl SynoGuardApp {
                         ui.label(raw("Reallocated_Sector_Ct"));
                         ui.label(raw("Current_Pending_Sector"));
                         ui.end_row();
-                        ui.label(
-                            egui::RichText::new(&disk.device)
-                                .small()
-                                .monospace()
-                                .color(egui::Color32::GRAY),
-                        );
+                        ui.vertical(|ui| {
+                            if let Some(device) = disk.device.as_deref() {
+                                ui.label(
+                                    egui::RichText::new(device)
+                                        .small()
+                                        .monospace()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Путь устройства не определён")
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            }
+                            if let Some(error) = disk.smart_error.as_deref() {
+                                ui.label(
+                                    egui::RichText::new(error)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(210, 145, 35)),
+                                );
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -1255,6 +1337,36 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_device_path_from_each_disk_record() {
+        let first = serde_json::json!({
+            "device": "/dev/sata1",
+            "model": "Disk One"
+        });
+        let second = serde_json::json!({
+            "device": "/dev/sata2",
+            "model": "Disk Two"
+        });
+
+        assert_eq!(disk_device_path(&first).as_deref(), Some("/dev/sata1"));
+        assert_eq!(disk_device_path(&second).as_deref(), Some("/dev/sata2"));
+    }
+
+    #[test]
+    fn normalizes_a_dsm_disk_id_to_its_device_path() {
+        let disk = serde_json::json!({ "id": "sata3" });
+        assert_eq!(disk_device_path(&disk).as_deref(), Some("/dev/sata3"));
+    }
+
+    #[test]
+    fn does_not_pick_a_device_path_from_unrelated_nested_data() {
+        let disk = serde_json::json!({
+            "model": "Disk without a mapped device",
+            "metadata": { "device": "/dev/sata1" }
+        });
+        assert_eq!(disk_device_path(&disk), None);
+    }
 
     #[test]
     fn accepts_valid_configuration() {
