@@ -25,6 +25,8 @@ struct Config {
     timeout_seconds: u64,
     #[serde(default)]
     nodes: Vec<Node>,
+    #[serde(default = "default_dark_theme")]
+    dark_theme: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,12 +42,17 @@ fn default_timeout() -> u64 {
     2
 }
 
+fn default_dark_theme() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             interval_seconds: default_interval(),
             timeout_seconds: default_timeout(),
             nodes: Vec::new(),
+            dark_theme: true,
         }
     }
 }
@@ -225,6 +232,7 @@ struct SynoGuardApp {
     timeout_input: String,
     filter_input: String,
     error: Option<String>,
+    transition_started: Instant,
 }
 
 impl SynoGuardApp {
@@ -254,6 +262,7 @@ impl SynoGuardApp {
             editing: None,
             filter_input: String::new(),
             error,
+            transition_started: Instant::now(),
         }
     }
 
@@ -320,6 +329,11 @@ impl SynoGuardApp {
 
 impl eframe::App for SynoGuardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_visuals(if self.config.dark_theme {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         self.receive_updates();
         ctx.request_repaint_after(Duration::from_millis(500));
 
@@ -331,34 +345,51 @@ impl eframe::App for SynoGuardApp {
                         .strong(),
                 );
                 ui.label(
-                    egui::RichText::new("TOTAL BLACK  /  NAS MONITOR")
+                    egui::RichText::new("МОНИТОРИНГ NAS")
                         .color(egui::Color32::GRAY)
                         .small(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let theme_label = if self.config.dark_theme {
+                        "Светлая тема"
+                    } else {
+                        "Тёмная тема"
+                    };
+                    if ui.button(theme_label).clicked() {
+                        self.config.dark_theme = !self.config.dark_theme;
+                        self.persist();
+                    }
                     ui.label(
-                        egui::RichText::new(format!("{} NODE(S)", self.config.nodes.len()))
+                        egui::RichText::new(format!("УЗЛОВ: {}", self.config.nodes.len()))
                             .monospace()
-                            .color(egui::Color32::LIGHT_GRAY),
+                            .color(ui.visuals().weak_text_color()),
                     );
                 });
             });
             ui.separator();
             ui.horizontal(|ui| {
                 for (label, page) in [
-                    ("OVERVIEW", Page::Dashboard),
-                    ("SERVERS", Page::Servers),
-                    ("EVENT LOG", Page::Events),
+                    ("ОБЗОР", Page::Dashboard),
+                    ("СЕРВЕРЫ", Page::Servers),
+                    ("ЖУРНАЛ СОБЫТИЙ", Page::Events),
                 ] {
                     if ui.selectable_label(self.page == page, label).clicked() {
-                        self.page = page;
+                        if self.page != page {
+                            self.page = page;
+                            self.transition_started = Instant::now();
+                        }
                     }
                 }
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
+            let elapsed = self.transition_started.elapsed();
+            let progress = (elapsed.as_secs_f32() / 0.18).clamp(0.0, 1.0);
+            if progress < 1.0 {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            ui.add_space(8.0 + (1.0 - progress) * 10.0);
             if let Some(err) = self.error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
                 ui.add_space(6.0);
@@ -374,16 +405,16 @@ impl eframe::App for SynoGuardApp {
 
 impl SynoGuardApp {
     fn dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Infrastructure");
+        ui.heading("Инфраструктура");
         ui.label(
-            egui::RichText::new("Live availability of your Synology devices")
+            egui::RichText::new("Состояние подключённых устройств Synology")
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(12.0);
         if self.config.nodes.is_empty() {
             ui.group(|ui| {
-                ui.label("Серверы ещё не добавлены.");
-                if ui.button("Добавить первый сервер").clicked() {
+                ui.label("Устройства ещё не добавлены.");
+                if ui.button("Добавить первое устройство").clicked() {
                     self.page = Page::Servers;
                 }
             });
@@ -412,11 +443,11 @@ impl SynoGuardApp {
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(if online {
-                                                "ONLINE"
+                                                "В СЕТИ"
                                             } else if state.is_some() {
-                                                "OFFLINE"
+                                                "НЕДОСТУПЕН"
                                             } else {
-                                                "WAITING"
+                                                "ОЖИДАНИЕ"
                                             })
                                             .color(color)
                                             .strong(),
@@ -432,7 +463,7 @@ impl SynoGuardApp {
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.label(format!(
-                                    "Latency: {}",
+                                    "Задержка: {}",
                                     state
                                         .and_then(|s| s.latency_ms)
                                         .map(|v| format!("{v} ms"))
@@ -440,7 +471,7 @@ impl SynoGuardApp {
                                 ));
                                 ui.separator();
                                 ui.label(format!(
-                                    "Last check: {}",
+                                    "Последняя проверка: {}",
                                     state.map(|s| s.checked_at.as_str()).unwrap_or("—")
                                 ));
                             });
@@ -451,26 +482,26 @@ impl SynoGuardApp {
     }
 
     fn servers(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Manage servers");
+        ui.heading("Управление серверами");
         ui.label(
-            egui::RichText::new("Добавляй устройства по IP-адресу или имени в локальной сети.")
+            egui::RichText::new("Добавляйте устройства по IP-адресу или имени в локальной сети.")
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(10.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(if self.editing.is_some() {
-                "EDIT SERVER"
+                "РЕДАКТИРОВАНИЕ СЕРВЕРА"
             } else {
-                "ADD SERVER"
+                "ДОБАВЛЕНИЕ СЕРВЕРА"
             });
             ui.horizontal(|ui| {
-                ui.label("Name");
+                ui.label("Имя");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
-                        .hint_text("Primary NAS")
+                        .hint_text("Основной NAS")
                         .desired_width(180.0),
                 );
-                ui.label("Address");
+                ui.label("Адрес");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.address_input)
                         .hint_text("192.168.1.100")
@@ -478,15 +509,15 @@ impl SynoGuardApp {
                 );
                 if ui
                     .button(if self.editing.is_some() {
-                        "Save changes"
+                        "Сохранить изменения"
                     } else {
-                        "Add server"
+                        "Добавить сервер"
                     })
                     .clicked()
                 {
                     self.add_or_update_server();
                 }
-                if self.editing.is_some() && ui.button("Cancel").clicked() {
+                if self.editing.is_some() && ui.button("Отмена").clicked() {
                     self.editing = None;
                     self.name_input.clear();
                     self.address_input.clear();
@@ -494,11 +525,11 @@ impl SynoGuardApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Check interval (sec)");
+                ui.label("Интервал проверки (сек.)");
                 ui.add(egui::TextEdit::singleline(&mut self.interval_input).desired_width(55.0));
-                ui.label("Timeout (sec)");
+                ui.label("Таймаут (сек.)");
                 ui.add(egui::TextEdit::singleline(&mut self.timeout_input).desired_width(55.0));
-                if ui.button("Apply settings").clicked() {
+                if ui.button("Применить настройки").clicked() {
                     match (
                         self.interval_input.parse::<u64>(),
                         self.timeout_input.parse::<u64>(),
@@ -527,12 +558,12 @@ impl SynoGuardApp {
                         .monospace()
                         .color(egui::Color32::GRAY),
                 );
-                if ui.button("Edit").clicked() {
+                if ui.button("Изменить").clicked() {
                     self.editing = Some(index);
                     self.name_input = node.name.clone();
                     self.address_input = node.address.clone();
                 }
-                if ui.button("Remove").clicked() {
+                if ui.button("Удалить").clicked() {
                     self.config.nodes.remove(index);
                     self.status.remove(&node.address);
                     self.persist();
@@ -548,19 +579,19 @@ impl SynoGuardApp {
     }
 
     fn event_log(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Event log");
+        ui.heading("Журнал событий");
         ui.horizontal(|ui| {
-            ui.label("Filter");
+            ui.label("Фильтр");
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter_input)
-                    .hint_text("server, address or message")
+                    .hint_text("сервер, адрес или сообщение")
                     .desired_width(260.0),
             );
-            if ui.button("Clear visible history").clicked() {
+            if ui.button("Очистить историю на экране").clicked() {
                 self.events.clear();
             }
             ui.label(
-                egui::RichText::new(format!("{} recent events", self.events.len()))
+                egui::RichText::new(format!("Событий: {}", self.events.len()))
                     .color(egui::Color32::GRAY),
             );
         });
@@ -613,6 +644,7 @@ fn main() -> eframe::Result<()> {
         .init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_titlebar(true)
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([850.0, 600.0]),
         ..Default::default()
@@ -633,6 +665,7 @@ mod tests {
         let config = Config {
             interval_seconds: 5,
             timeout_seconds: 2,
+            dark_theme: true,
             nodes: vec![Node {
                 name: "NAS".into(),
                 address: "192.168.1.10".into(),
@@ -671,6 +704,7 @@ mod tests {
         let config = Config {
             interval_seconds: 5,
             timeout_seconds: 2,
+            dark_theme: true,
             nodes: vec![
                 Node {
                     name: "NAS".into(),

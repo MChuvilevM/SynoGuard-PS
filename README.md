@@ -1,48 +1,36 @@
-# SynoGuard 2.0 (Rust)
+# SynoGuard 2.0
 
-A lightweight desktop application for monitoring Synology NAS devices.
+Настольное приложение для мониторинга устройств Synology NAS.
 
-## Current features
+## Что уже работает
 
-- Native desktop interface built with Rust and egui/eframe.
-- Total Black-inspired dashboard.
-- Add, edit and remove servers in the application.
-- Accepts IPv4, IPv6 and local hostnames (for example, `nas.local`).
-- Configurable check interval and timeout.
-- Online/offline state and response latency.
-- Event log for availability changes and monitoring errors.
-- Configuration is saved to `synoguard.json`; events are appended to `synoguard-events.log`.
+- Нативный интерфейс на Rust и egui/eframe.
+- Русскоязычный интерфейс.
+- Переключение светлой и тёмной темы с сохранением выбора.
+- Плавное движение содержимого при переключении разделов.
+- Добавление, изменение и удаление серверов.
+- Поддержка IPv4, IPv6 и локальных имён (например, `nas.local`).
+- Настраиваемые интервал проверки и таймаут.
+- Отображение доступности и задержки ответа.
+- Журнал событий при изменении доступности и ошибках мониторинга.
+- Настройки сохраняются в `synoguard.json`, события дописываются в `synoguard-events.log`.
 
-## Run from source
+## Запуск из исходного кода
 
-Install the stable Rust toolchain, then run:
+Установите стабильную версию Rust и выполните:
 
 ```bash
 cargo run
 ```
 
-On first launch the server list is empty. Open **Servers** to add a device.
+При первом запуске список серверов пуст. Откройте раздел «Серверы», чтобы добавить устройство.
 
-The application uses the system `ping` command to check reachability. ICMP traffic must be allowed by the device and network.
+Сейчас доступность проверяется системной командой `ping`. Для ответа устройства и сети должен быть разрешён ICMP.
 
-## Configuration
-
-The application creates `synoguard.json` when you save your first settings. Example:
-
-```json
-{
-  "interval_seconds": 5,
-  "timeout_seconds": 2,
-  "nodes": [
-    { "name": "Primary NAS", "address": "192.168.1.100" }
-  ]
-}
-```
-
-## Build
+## Сборка
 
 ```bash
 cargo build --release
 ```
 
-This is the first desktop UI milestone. Telegram notifications, richer history charts, and installer packaging are planned separately.
+Следующий этап проекта — подключение к Synology DSM API и получение реальных данных о дисках, температуре и S.M.A.R.T.
