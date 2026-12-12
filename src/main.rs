@@ -382,7 +382,9 @@ fn evaluate_smart_health(
     }
 }
 
-fn read_power_on_hours(attributes: &[dsm::SmartAttribute]) -> (Option<u64>, Option<String>, Option<String>) {
+fn read_power_on_hours(
+    attributes: &[dsm::SmartAttribute],
+) -> (Option<u64>, Option<String>, Option<String>) {
     let Some(attribute) = attributes
         .iter()
         .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
