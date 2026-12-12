@@ -330,9 +330,30 @@ impl SynoGuardApp {
 impl eframe::App for SynoGuardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(if self.config.dark_theme {
-            egui::Visuals::dark()
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = egui::Color32::from_rgb(13, 18, 30);
+            visuals.window_fill = egui::Color32::from_rgb(20, 27, 43);
+            visuals
         } else {
-            egui::Visuals::light()
+            let mut visuals = egui::Visuals::light();
+            visuals.panel_fill = egui::Color32::from_rgb(241, 246, 252);
+            visuals.window_fill = egui::Color32::WHITE;
+            visuals
+        });
+        ctx.style_mut(|style| {
+            style.spacing.button_padding = egui::vec2(14.0, 9.0);
+            style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            style.visuals.window_corner_radius = egui::CornerRadius::same(18);
+            style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(12);
+            style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(12);
+            style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(12);
+            style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(12);
+            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 48, 70);
+            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0, 145, 125);
+            style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 190, 145);
+            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(225, 238, 250);
+            style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+            style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
         });
         self.receive_updates();
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -405,12 +426,33 @@ impl eframe::App for SynoGuardApp {
 
 impl SynoGuardApp {
     fn dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Инфраструктура");
+        ui.heading(egui::RichText::new("Центр мониторинга").size(27.0).strong());
         ui.label(
-            egui::RichText::new("Состояние подключённых устройств Synology")
+            egui::RichText::new("Инфраструктура Synology · состояние узлов и доступность")
                 .color(egui::Color32::GRAY),
         );
-        ui.add_space(12.0);
+        ui.add_space(14.0);
+        let online_count = self.config.nodes.iter().filter(|node| self.status.get(&node.address).map(|s| s.online).unwrap_or(false)).count();
+        let offline_count = self.config.nodes.iter().filter(|node| self.status.get(&node.address).map(|s| !s.online).unwrap_or(false)).count();
+        ui.horizontal(|ui| {
+            for (label, value, color) in [
+                ("ВСЕГО УЗЛОВ", self.config.nodes.len().to_string(), egui::Color32::from_rgb(80, 170, 255)),
+                ("В СЕТИ", online_count.to_string(), egui::Color32::from_rgb(0, 210, 145)),
+                ("НЕДОСТУПНЫ", offline_count.to_string(), egui::Color32::from_rgb(255, 85, 105)),
+            ] {
+                egui::Frame::group(ui.style())
+                    .fill(if self.config.dark_theme { egui::Color32::from_rgb(24, 34, 52) } else { egui::Color32::WHITE })
+                    .stroke(egui::Stroke::new(1.0, color))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(145.0);
+                        ui.label(egui::RichText::new(label).small().color(color).strong());
+                        ui.label(egui::RichText::new(value).size(25.0).strong());
+                    });
+            }
+        });
+        ui.add_space(8.0);
         if self.config.nodes.is_empty() {
             ui.group(|ui| {
                 ui.label("Устройства ещё не добавлены.");
@@ -427,7 +469,20 @@ impl SynoGuardApp {
                     let state = self.status.get(&node.address);
                     let online = state.map(|s| s.online).unwrap_or(false);
                     egui::Frame::group(ui.style())
-                        .fill(egui::Color32::from_rgb(10, 10, 10))
+                        .fill(if self.config.dark_theme {
+                            egui::Color32::from_rgb(24, 34, 52)
+                        } else {
+                            egui::Color32::WHITE
+                        })
+                        .stroke(egui::Stroke::new(1.0, if online {
+                            egui::Color32::from_rgb(0, 205, 145)
+                        } else if state.is_some() {
+                            egui::Color32::from_rgb(245, 82, 100)
+                        } else {
+                            egui::Color32::from_rgb(95, 135, 180)
+                        }))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.set_min_width(300.0);
                             ui.horizontal(|ui| {
@@ -482,13 +537,18 @@ impl SynoGuardApp {
     }
 
     fn servers(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Управление серверами");
+        ui.heading(egui::RichText::new("Управление серверами").size(25.0).strong());
         ui.label(
             egui::RichText::new("Добавляйте устройства по IP-адресу или имени в локальной сети.")
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(10.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        egui::Frame::group(ui.style())
+            .fill(if self.config.dark_theme { egui::Color32::from_rgb(24, 34, 52) } else { egui::Color32::WHITE })
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(65, 125, 175)))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
             ui.label(if self.editing.is_some() {
                 "РЕДАКТИРОВАНИЕ СЕРВЕРА"
             } else {
@@ -579,7 +639,7 @@ impl SynoGuardApp {
     }
 
     fn event_log(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Журнал событий");
+        ui.heading(egui::RichText::new("Журнал событий").size(25.0).strong());
         ui.horizontal(|ui| {
             ui.label("Фильтр");
             ui.add(
