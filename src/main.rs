@@ -174,7 +174,7 @@ struct DsmDiskView {
     device: Option<String>,
     capacity: Option<String>,
     temperature: Option<String>,
-    power_on_hours: Option<u64>,
+    power_on_hours: Option<PowerOnTime>,
     power_on_hours_raw: Option<String>,
     power_on_hours_note: Option<String>,
     smart_health: SmartHealth,
@@ -336,35 +336,70 @@ struct PowerOnTime {
 
 fn parse_power_on_time(raw: &str) -> Option<PowerOnTime> {
     let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
 
-    // Старые DSM/диски могут возвращать просто целое число часов.
+    // Часть DSM/ATA-устройств возвращает только количество часов.
     if let Ok(hours) = raw.parse::<u64>() {
         return Some(PowerOnTime {
             total_millis: hours.checked_mul(3_600_000)?,
         });
     }
 
-    // Новые ответы встречаются в виде "6612h+29m+41.521s".
+    // Поддерживаем варианты DSM/SMART: 6612h+29m+41.521s,
+    // 6612 h 29 min 41.521 sec, 6612 hours и 396720 minutes.
+    let normalized = raw
+        .to_ascii_lowercase()
+        .replace("hours", "h")
+        .replace("hour", "h")
+        .replace("hrs", "h")
+        .replace("hr", "h")
+        .replace("minutes", "m")
+        .replace("minute", "m")
+        .replace("mins", "m")
+        .replace("min", "m")
+        .replace("seconds", "s")
+        .replace("second", "s")
+        .replace("secs", "s")
+        .replace("sec", "s")
+        .replace("days", "d")
+        .replace("day", "d");
+
     let mut total_millis = 0.0_f64;
+    let mut number = String::new();
     let mut found_component = false;
 
-    for component in raw.split('+') {
-        let component = component.trim();
-        let (number, multiplier) = match component.chars().last()? {
-            'h' => (&component[..component.len() - 1], 3_600_000.0),
-            'm' => (&component[..component.len() - 1], 60_000.0),
-            's' => (&component[..component.len() - 1], 1_000.0),
+    for character in normalized.chars() {
+        if character.is_ascii_digit() || character == '.' {
+            number.push(character);
+            continue;
+        }
+
+        if character.is_ascii_whitespace() || character == '+' || character == ',' {
+            continue;
+        }
+
+        let multiplier = match character {
+            'd' => 86_400_000.0,
+            'h' => 3_600_000.0,
+            'm' => 60_000.0,
+            's' => 1_000.0,
             _ => return None,
         };
+
         let value = number.parse::<f64>().ok()?;
         if !value.is_finite() || value < 0.0 {
             return None;
         }
         total_millis += value * multiplier;
+        number.clear();
         found_component = true;
     }
 
-    if !found_component || !total_millis.is_finite() || total_millis > u64::MAX as f64 {
+    if !number.is_empty() || !found_component || !total_millis.is_finite()
+        || total_millis > u64::MAX as f64
+    {
         return None;
     }
 
@@ -480,7 +515,22 @@ fn read_power_on_hours(
 ) -> (Option<PowerOnTime>, Option<String>, Option<String>) {
     let Some(attribute) = attributes
         .iter()
-        .find(|attribute| attribute.name.eq_ignore_ascii_case("Power_On_Hours"))
+        .find(|attribute| {
+            let normalized = attribute.name.to_ascii_lowercase().replace(['_', '-', ' '], "");
+            matches!(
+                normalized.as_str(),
+                "poweronhours"
+                    | "poweronhoursandmilliseconds"
+                    | "accumulatedpowerontime"
+                    | "accumulatedpoweronhours"
+                    | "powerontime"
+            )
+        })
+        .or_else(|| attributes.iter().find(|attribute| {
+            attribute.id.trim() == "9"
+                && attribute.name.to_ascii_lowercase().contains("power")
+                && attribute.name.to_ascii_lowercase().contains("on")
+        }))
     else {
         return (
             None,
@@ -1598,6 +1648,48 @@ mod tests {
         let time = parse_power_on_time("6612h+29m+41.521s").unwrap();
         assert_eq!(time.total_millis, 23_804_981_521);
         assert_eq!(format_power_on_duration(time), "6612 ч 29 мин 41,521 с");
+    }
+
+    #[test]
+    fn parses_common_hdd_and_ssd_power_on_time_formats() {
+        for (raw, expected) in [
+            ("6612h+29m+41.521s", 23_804_981_521),
+            ("6612 h 29 min 41.521 sec", 23_804_981_521),
+            ("6612 hours", 23_803_200_000),
+            ("396720 minutes", 23_803_200_000),
+            ("275.5 days", 23_803_200_000),
+        ] {
+            assert_eq!(
+                parse_power_on_time(raw).map(|time| time.total_millis),
+                Some(expected),
+                "failed to parse {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_power_on_time_by_common_smart_attribute_names() {
+        for name in [
+            "Power_On_Hours",
+            "Power_On_Hours_and_Milliseconds",
+            "Accumulated_power_on_time",
+            "Accumulated_power_on_hours",
+        ] {
+            let attribute = dsm::SmartAttribute {
+                id: "9".into(),
+                name: name.into(),
+                current: "100".into(),
+                worst: "100".into(),
+                threshold: "0".into(),
+                raw: "1000".into(),
+                status: "OK".into(),
+            };
+            assert_eq!(
+                read_power_on_hours(std::slice::from_ref(&attribute)).0,
+                parse_power_on_time("1000"),
+                "failed to recognize {name}"
+            );
+        }
     }
 
     #[test]
