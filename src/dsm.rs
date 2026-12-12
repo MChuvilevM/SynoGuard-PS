@@ -91,7 +91,9 @@ impl DsmClient {
         let mut endpoint = Url::parse(&config.base_url)
             .map_err(|_| "Некорректный адрес DSM. Укажите URL вида https://nas:5001".to_string())?;
         if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
-            return Err("Адрес DSM должен использовать HTTP или HTTPS и содержать имя узла.".into());
+            return Err(
+                "Адрес DSM должен использовать HTTP или HTTPS и содержать имя узла.".into(),
+            );
         }
         endpoint.set_path(API_PATH);
         endpoint.set_query(None);
