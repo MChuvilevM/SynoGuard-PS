@@ -397,7 +397,9 @@ fn parse_power_on_time(raw: &str) -> Option<PowerOnTime> {
         found_component = true;
     }
 
-    if !number.is_empty() || !found_component || !total_millis.is_finite()
+    if !number.is_empty()
+        || !found_component
+        || !total_millis.is_finite()
         || total_millis > u64::MAX as f64
     {
         return None;
@@ -516,7 +518,10 @@ fn read_power_on_hours(
     let Some(attribute) = attributes
         .iter()
         .find(|attribute| {
-            let normalized = attribute.name.to_ascii_lowercase().replace(['_', '-', ' '], "");
+            let normalized = attribute
+                .name
+                .to_ascii_lowercase()
+                .replace(['_', '-', ' '], "");
             matches!(
                 normalized.as_str(),
                 "poweronhours"
@@ -526,11 +531,13 @@ fn read_power_on_hours(
                     | "powerontime"
             )
         })
-        .or_else(|| attributes.iter().find(|attribute| {
-            attribute.id.trim() == "9"
-                && attribute.name.to_ascii_lowercase().contains("power")
-                && attribute.name.to_ascii_lowercase().contains("on")
-        }))
+        .or_else(|| {
+            attributes.iter().find(|attribute| {
+                attribute.id.trim() == "9"
+                    && attribute.name.to_ascii_lowercase().contains("power")
+                    && attribute.name.to_ascii_lowercase().contains("on")
+            })
+        })
     else {
         return (
             None,
