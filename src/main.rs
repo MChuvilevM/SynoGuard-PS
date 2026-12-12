@@ -432,16 +432,52 @@ impl SynoGuardApp {
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(14.0);
-        let online_count = self.config.nodes.iter().filter(|node| self.status.get(&node.address).map(|s| s.online).unwrap_or(false)).count();
-        let offline_count = self.config.nodes.iter().filter(|node| self.status.get(&node.address).map(|s| !s.online).unwrap_or(false)).count();
+        let online_count = self
+            .config
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.status
+                    .get(&node.address)
+                    .map(|s| s.online)
+                    .unwrap_or(false)
+            })
+            .count();
+        let offline_count = self
+            .config
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.status
+                    .get(&node.address)
+                    .map(|s| !s.online)
+                    .unwrap_or(false)
+            })
+            .count();
         ui.horizontal(|ui| {
             for (label, value, color) in [
-                ("ВСЕГО УЗЛОВ", self.config.nodes.len().to_string(), egui::Color32::from_rgb(80, 170, 255)),
-                ("В СЕТИ", online_count.to_string(), egui::Color32::from_rgb(0, 210, 145)),
-                ("НЕДОСТУПНЫ", offline_count.to_string(), egui::Color32::from_rgb(255, 85, 105)),
+                (
+                    "ВСЕГО УЗЛОВ",
+                    self.config.nodes.len().to_string(),
+                    egui::Color32::from_rgb(80, 170, 255),
+                ),
+                (
+                    "В СЕТИ",
+                    online_count.to_string(),
+                    egui::Color32::from_rgb(0, 210, 145),
+                ),
+                (
+                    "НЕДОСТУПНЫ",
+                    offline_count.to_string(),
+                    egui::Color32::from_rgb(255, 85, 105),
+                ),
             ] {
                 egui::Frame::group(ui.style())
-                    .fill(if self.config.dark_theme { egui::Color32::from_rgb(24, 34, 52) } else { egui::Color32::WHITE })
+                    .fill(if self.config.dark_theme {
+                        egui::Color32::from_rgb(24, 34, 52)
+                    } else {
+                        egui::Color32::WHITE
+                    })
                     .stroke(egui::Stroke::new(1.0, color))
                     .corner_radius(egui::CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(12))
@@ -474,13 +510,16 @@ impl SynoGuardApp {
                         } else {
                             egui::Color32::WHITE
                         })
-                        .stroke(egui::Stroke::new(1.0, if online {
-                            egui::Color32::from_rgb(0, 205, 145)
-                        } else if state.is_some() {
-                            egui::Color32::from_rgb(245, 82, 100)
-                        } else {
-                            egui::Color32::from_rgb(95, 135, 180)
-                        }))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if online {
+                                egui::Color32::from_rgb(0, 205, 145)
+                            } else if state.is_some() {
+                                egui::Color32::from_rgb(245, 82, 100)
+                            } else {
+                                egui::Color32::from_rgb(95, 135, 180)
+                            },
+                        ))
                         .corner_radius(egui::CornerRadius::same(16))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
@@ -537,77 +576,91 @@ impl SynoGuardApp {
     }
 
     fn servers(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("Управление серверами").size(25.0).strong());
+        ui.heading(
+            egui::RichText::new("Управление серверами")
+                .size(25.0)
+                .strong(),
+        );
         ui.label(
             egui::RichText::new("Добавляйте устройства по IP-адресу или имени в локальной сети.")
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(10.0);
         egui::Frame::group(ui.style())
-            .fill(if self.config.dark_theme { egui::Color32::from_rgb(24, 34, 52) } else { egui::Color32::WHITE })
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(65, 125, 175)))
+            .fill(if self.config.dark_theme {
+                egui::Color32::from_rgb(24, 34, 52)
+            } else {
+                egui::Color32::WHITE
+            })
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(65, 125, 175),
+            ))
             .corner_radius(egui::CornerRadius::same(16))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
-            ui.label(if self.editing.is_some() {
-                "РЕДАКТИРОВАНИЕ СЕРВЕРА"
-            } else {
-                "ДОБАВЛЕНИЕ СЕРВЕРА"
-            });
-            ui.horizontal(|ui| {
-                ui.label("Имя");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.name_input)
-                        .hint_text("Основной NAS")
-                        .desired_width(180.0),
-                );
-                ui.label("Адрес");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.address_input)
-                        .hint_text("192.168.1.100")
-                        .desired_width(200.0),
-                );
-                if ui
-                    .button(if self.editing.is_some() {
-                        "Сохранить изменения"
-                    } else {
-                        "Добавить сервер"
-                    })
-                    .clicked()
-                {
-                    self.add_or_update_server();
-                }
-                if self.editing.is_some() && ui.button("Отмена").clicked() {
-                    self.editing = None;
-                    self.name_input.clear();
-                    self.address_input.clear();
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Интервал проверки (сек.)");
-                ui.add(egui::TextEdit::singleline(&mut self.interval_input).desired_width(55.0));
-                ui.label("Таймаут (сек.)");
-                ui.add(egui::TextEdit::singleline(&mut self.timeout_input).desired_width(55.0));
-                if ui.button("Применить настройки").clicked() {
-                    match (
-                        self.interval_input.parse::<u64>(),
-                        self.timeout_input.parse::<u64>(),
-                    ) {
-                        (Ok(interval), Ok(timeout)) if interval > 0 && timeout > 0 => {
-                            self.config.interval_seconds = interval;
-                            self.config.timeout_seconds = timeout;
-                            self.persist();
-                        }
-                        _ => {
-                            self.error = Some(
-                                "Интервал и таймаут должны быть целыми числами больше нуля.".into(),
-                            )
+                ui.label(if self.editing.is_some() {
+                    "РЕДАКТИРОВАНИЕ СЕРВЕРА"
+                } else {
+                    "ДОБАВЛЕНИЕ СЕРВЕРА"
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Имя");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.name_input)
+                            .hint_text("Основной NAS")
+                            .desired_width(180.0),
+                    );
+                    ui.label("Адрес");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.address_input)
+                            .hint_text("192.168.1.100")
+                            .desired_width(200.0),
+                    );
+                    if ui
+                        .button(if self.editing.is_some() {
+                            "Сохранить изменения"
+                        } else {
+                            "Добавить сервер"
+                        })
+                        .clicked()
+                    {
+                        self.add_or_update_server();
+                    }
+                    if self.editing.is_some() && ui.button("Отмена").clicked() {
+                        self.editing = None;
+                        self.name_input.clear();
+                        self.address_input.clear();
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Интервал проверки (сек.)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.interval_input).desired_width(55.0),
+                    );
+                    ui.label("Таймаут (сек.)");
+                    ui.add(egui::TextEdit::singleline(&mut self.timeout_input).desired_width(55.0));
+                    if ui.button("Применить настройки").clicked() {
+                        match (
+                            self.interval_input.parse::<u64>(),
+                            self.timeout_input.parse::<u64>(),
+                        ) {
+                            (Ok(interval), Ok(timeout)) if interval > 0 && timeout > 0 => {
+                                self.config.interval_seconds = interval;
+                                self.config.timeout_seconds = timeout;
+                                self.persist();
+                            }
+                            _ => {
+                                self.error = Some(
+                                    "Интервал и таймаут должны быть целыми числами больше нуля."
+                                        .into(),
+                                )
+                            }
                         }
                     }
-                }
+                });
             });
-        });
         ui.add_space(10.0);
         let nodes = self.config.nodes.clone();
         for (index, node) in nodes.iter().enumerate() {
