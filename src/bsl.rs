@@ -1,7 +1,7 @@
 //! Связь SynoGuard с BSL-модулем, работающим внутри 1С:Предприятия.
- //!
- //! Этот модуль не интерпретирует BSL самостоятельно. Он вызывает опубликованный
- //! HTTP-сервис конфигурации 1С, где выполняется код платформой 1С.
+//!
+//! Этот модуль не интерпретирует BSL самостоятельно. Он вызывает опубликованный
+//! HTTP-сервис конфигурации 1С, где выполняется код платформой 1С.
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,10 @@ impl BslClientConfig {
 pub enum BslCommand {
     Ping,
     GetPlatformInfo,
-    RunScenario { name: String, parameters: serde_json::Value },
+    RunScenario {
+        name: String,
+        parameters: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,9 +63,7 @@ pub struct BslClient {
 
 impl BslClient {
     pub fn new(config: BslClientConfig) -> Result<Self, String> {
-        if !config.endpoint.starts_with("http://")
-            && !config.endpoint.starts_with("https://")
-        {
+        if !config.endpoint.starts_with("http://") && !config.endpoint.starts_with("https://") {
             return Err("Адрес BSL-шлюза должен начинаться с http:// или https://".into());
         }
 
