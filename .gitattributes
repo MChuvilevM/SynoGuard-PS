@@ -1,0 +1,6 @@
+# Keep GitHub language statistics aligned with the active codebase.
+*.rs linguist-language=Rust
+*.bsl linguist-detectable
+
+# The original PowerShell entry point is retained for reference, not as an active language.
+src/SynoGuard-Core.ps1 -linguist-detectable
