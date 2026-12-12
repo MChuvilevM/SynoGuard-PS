@@ -196,7 +196,6 @@ enum DsmMessage {
     Finished(Result<Vec<DsmDiskView>, String>),
 }
 
-
 fn find_scalar_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     match value {
         serde_json::Value::Object(map) => {
@@ -209,11 +208,12 @@ fn find_scalar_field(value: &serde_json::Value, keys: &[&str]) -> Option<String>
                     _ => {}
                 }
             }
-            map.values().find_map(|child| find_scalar_field(child, keys))
+            map.values()
+                .find_map(|child| find_scalar_field(child, keys))
         }
-        serde_json::Value::Array(items) => {
-            items.iter().find_map(|child| find_scalar_field(child, keys))
-        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|child| find_scalar_field(child, keys)),
         _ => None,
     }
 }
@@ -244,7 +244,6 @@ fn format_power_on_time(hours: u64) -> String {
     }
 }
 
-
 fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
     let client = dsm::DsmClient::connect(&config)?;
     let storage = client.load_storage_info()?;
@@ -262,7 +261,14 @@ fn collect_dsm(config: dsm::DsmConfig) -> Result<Vec<DsmDiskView>, String> {
         let model = friendly_disk_name(&disk_model(disk_info, &device));
         let capacity = find_scalar_field(
             disk_info,
-            &["capacity", "size", "disk_size", "size_total", "total_size", "disk_size_bytes"],
+            &[
+                "capacity",
+                "size",
+                "disk_size",
+                "size_total",
+                "total_size",
+                "disk_size_bytes",
+            ],
         );
 
         let attributes = client.get_smart_info(&device)?;
