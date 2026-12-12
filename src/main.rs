@@ -138,8 +138,7 @@ struct LogEntry {
     message: String,
 }
 
-#[derive(Debug, Clone)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Debug, Clone, Copy, PartialEq, Eq)]
 enum SmartHealth {
     Healthy,
     Warning,
@@ -306,7 +305,8 @@ fn evaluate_smart_health(
     for attribute in attributes {
         let current = attribute.current.parse::<u64>().ok();
         let threshold = attribute.threshold.parse::<u64>().ok();
-        if matches!((current, threshold), (Some(value), Some(limit)) if limit > 0 && value <= limit) {
+        if matches!((current, threshold), (Some(value), Some(limit)) if limit > 0 && value <= limit)
+        {
             return SmartHealth::Critical;
         }
         if !attribute.status.trim().is_empty()
