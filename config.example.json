@@ -1,0 +1,14 @@
+{
+  "interval_seconds": 5,
+  "timeout_seconds": 2,
+  "nodes": [
+    {
+      "name": "Primary NAS",
+      "address": "192.168.1.100"
+    },
+    {
+      "name": "Backup NAS",
+      "address": "192.168.1.101"
+    }
+  ]
+}
