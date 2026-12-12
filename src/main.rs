@@ -138,7 +138,7 @@ struct LogEntry {
     message: String,
 }
 
-#[derive(Debug, Clone, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SmartHealth {
     Healthy,
     Warning,
