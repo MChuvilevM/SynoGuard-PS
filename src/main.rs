@@ -1,3 +1,5 @@
+mod bsl;
+
 use chrono::Local;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
