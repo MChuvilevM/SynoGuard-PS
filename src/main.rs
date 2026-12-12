@@ -33,12 +33,20 @@ struct Node {
     address: String,
 }
 
-fn default_interval() -> u64 { 5 }
-fn default_timeout() -> u64 { 2 }
+fn default_interval() -> u64 {
+    5
+}
+fn default_timeout() -> u64 {
+    2
+}
 
 impl Default for Config {
     fn default() -> Self {
-        Self { interval_seconds: default_interval(), timeout_seconds: default_timeout(), nodes: Vec::new() }
+        Self {
+            interval_seconds: default_interval(),
+            timeout_seconds: default_timeout(),
+            nodes: Vec::new(),
+        }
     }
 }
 
@@ -57,13 +65,26 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.interval_seconds == 0 { return Err("Интервал проверки должен быть больше нуля.".into()); }
-        if self.timeout_seconds == 0 { return Err("Таймаут должен быть больше нуля.".into()); }
+        if self.interval_seconds == 0 {
+            return Err("Интервал проверки должен быть больше нуля.".into());
+        }
+        if self.timeout_seconds == 0 {
+            return Err("Таймаут должен быть больше нуля.".into());
+        }
         let mut addresses = std::collections::HashSet::new();
         for node in &self.nodes {
-            if node.name.trim().is_empty() { return Err("У сервера должно быть имя.".into()); }
-            if !valid_address(&node.address) { return Err(format!("Некорректный IP-адрес или имя узла: {}", node.address)); }
-            if !addresses.insert(node.address.to_lowercase()) { return Err(format!("Адрес {} уже добавлен.", node.address)); }
+            if node.name.trim().is_empty() {
+                return Err("У сервера должно быть имя.".into());
+            }
+            if !valid_address(&node.address) {
+                return Err(format!(
+                    "Некорректный IP-адрес или имя узла: {}",
+                    node.address
+                ));
+            }
+            if !addresses.insert(node.address.to_lowercase()) {
+                return Err(format!("Адрес {} уже добавлен.", node.address));
+            }
         }
         Ok(())
     }
@@ -71,9 +92,15 @@ impl Config {
 
 fn valid_address(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() || value.contains('/') || value.contains(' ') { return false; }
-    if value.parse::<IpAddr>().is_ok() { return true; }
-    if value.len() > 253 { return false; }
+    if value.is_empty() || value.contains('/') || value.contains(' ') {
+        return false;
+    }
+    if value.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if value.len() > 253 {
+        return false;
+    }
     value.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
@@ -127,34 +154,49 @@ fn start_monitor(initial: Config, tx: Sender<MonitorMessage>) -> Sender<Config> 
         let mut config = initial;
         let mut previous: HashMap<String, bool> = HashMap::new();
         loop {
-            while let Ok(updated) = config_rx.try_recv() { config = updated; }
+            while let Ok(updated) = config_rx.try_recv() {
+                config = updated;
+            }
             for node in config.nodes.clone() {
-                let (online, latency, error) = probe(&node, Duration::from_secs(config.timeout_seconds));
+                let (online, latency, error) =
+                    probe(&node, Duration::from_secs(config.timeout_seconds));
                 let checked_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 let view = NodeView {
-                    name: node.name.clone(), address: node.address.clone(), online, latency_ms: latency,
+                    name: node.name.clone(),
+                    address: node.address.clone(),
+                    online,
+                    latency_ms: latency,
                     checked_at: checked_at.clone(),
                 };
                 let _ = tx.send(MonitorMessage::Status(view));
-                let changed = previous.get(&node.address).map(|old| *old != online).unwrap_or(true);
+                let changed = previous
+                    .get(&node.address)
+                    .map(|old| *old != online)
+                    .unwrap_or(true);
                 if changed || error.is_some() {
                     let (level, message) = if let Some(error) = error {
-                        ("ERROR".to_string(), format!("Не удалось запустить проверку: {error}"))
+                        (
+                            "ERROR".to_string(),
+                            format!("Не удалось запустить проверку: {error}"),
+                        )
                     } else if online {
                         ("INFO".to_string(), "Соединение восстановлено.".to_string())
                     } else {
                         ("WARN".to_string(), "Сервер недоступен.".to_string())
                     };
                     let _ = tx.send(MonitorMessage::Event(LogEntry {
-                        timestamp: checked_at, level, server: node.name.clone(),
-                        address: node.address.clone(), message,
+                        timestamp: checked_at,
+                        level,
+                        server: node.name.clone(),
+                        address: node.address.clone(),
+                        message,
                     }));
                 }
                 previous.insert(node.address, online);
             }
             match config_rx.recv_timeout(Duration::from_secs(config.interval_seconds)) {
                 Ok(updated) => config = updated,
-                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -163,7 +205,11 @@ fn start_monitor(initial: Config, tx: Sender<MonitorMessage>) -> Sender<Config> 
 }
 
 #[derive(PartialEq)]
-enum Page { Dashboard, Servers, Events }
+enum Page {
+    Dashboard,
+    Servers,
+    Events,
+}
 
 struct SynoGuardApp {
     config: Config,
@@ -187,48 +233,75 @@ impl SynoGuardApp {
         let mut error = None;
         let config = match Config::load(Path::new(CONFIG_FILE)) {
             Ok(config) => config,
-            Err(err) if Path::new(CONFIG_FILE).exists() => { error = Some(format!("Не удалось прочитать конфигурацию: {err}")); Config::default() }
+            Err(err) if Path::new(CONFIG_FILE).exists() => {
+                error = Some(format!("Не удалось прочитать конфигурацию: {err}"));
+                Config::default()
+            }
             Err(_) => Config::default(),
         };
         let config_tx = start_monitor(config.clone(), tx);
         Self {
             interval_input: config.interval_seconds.to_string(),
             timeout_input: config.timeout_seconds.to_string(),
-            config, status: HashMap::new(), events: VecDeque::new(), rx, config_tx,
-            page: Page::Dashboard, name_input: String::new(), address_input: String::new(),
-            editing: None, filter_input: String::new(), error,
+            config,
+            status: HashMap::new(),
+            events: VecDeque::new(),
+            rx,
+            config_tx,
+            page: Page::Dashboard,
+            name_input: String::new(),
+            address_input: String::new(),
+            editing: None,
+            filter_input: String::new(),
+            error,
         }
     }
 
     fn persist(&mut self) {
         match self.config.save(Path::new(CONFIG_FILE)) {
-            Ok(()) => { let _ = self.config_tx.send(self.config.clone()); self.error = None; }
+            Ok(()) => {
+                let _ = self.config_tx.send(self.config.clone());
+                self.error = None;
+            }
             Err(err) => self.error = Some(err),
         }
     }
 
     fn push_event(&mut self, event: LogEntry) {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(LOG_FILE) {
-            let _ = writeln!(file, "{} [{}] {} ({}): {}", event.timestamp, event.level, event.server, event.address, event.message);
+            let _ = writeln!(
+                file,
+                "{} [{}] {} ({}): {}",
+                event.timestamp, event.level, event.server, event.address, event.message
+            );
         }
         self.events.push_front(event);
-        while self.events.len() > MAX_EVENTS { self.events.pop_back(); }
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_back();
+        }
     }
 
     fn receive_updates(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                MonitorMessage::Status(view) => { self.status.insert(view.address.clone(), view); }
+                MonitorMessage::Status(view) => {
+                    self.status.insert(view.address.clone(), view);
+                }
                 MonitorMessage::Event(event) => self.push_event(event),
             }
         }
     }
 
     fn add_or_update_server(&mut self) {
-        let node = Node { name: self.name_input.trim().to_string(), address: self.address_input.trim().to_string() };
+        let node = Node {
+            name: self.name_input.trim().to_string(),
+            address: self.address_input.trim().to_string(),
+        };
         let mut candidate = self.config.clone();
         if let Some(index) = self.editing {
-            if index < candidate.nodes.len() { candidate.nodes[index] = node; }
+            if index < candidate.nodes.len() {
+                candidate.nodes[index] = node;
+            }
         } else {
             candidate.nodes.push(node);
         }
@@ -252,16 +325,34 @@ impl eframe::App for SynoGuardApp {
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("SYNOGUARD").color(egui::Color32::from_rgb(0, 230, 118)).strong());
-                ui.label(egui::RichText::new("TOTAL BLACK  /  NAS MONITOR").color(egui::Color32::GRAY).small());
+                ui.heading(
+                    egui::RichText::new("SYNOGUARD")
+                        .color(egui::Color32::from_rgb(0, 230, 118))
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("TOTAL BLACK  /  NAS MONITOR")
+                        .color(egui::Color32::GRAY)
+                        .small(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{} NODE(S)", self.config.nodes.len())).monospace().color(egui::Color32::LIGHT_GRAY));
+                    ui.label(
+                        egui::RichText::new(format!("{} NODE(S)", self.config.nodes.len()))
+                            .monospace()
+                            .color(egui::Color32::LIGHT_GRAY),
+                    );
                 });
             });
             ui.separator();
             ui.horizontal(|ui| {
-                for (label, page) in [("OVERVIEW", Page::Dashboard), ("SERVERS", Page::Servers), ("EVENT LOG", Page::Events)] {
-                    if ui.selectable_label(self.page == page, label).clicked() { self.page = page; }
+                for (label, page) in [
+                    ("OVERVIEW", Page::Dashboard),
+                    ("SERVERS", Page::Servers),
+                    ("EVENT LOG", Page::Events),
+                ] {
+                    if ui.selectable_label(self.page == page, label).clicked() {
+                        self.page = page;
+                    }
                 }
             });
         });
@@ -284,58 +375,121 @@ impl eframe::App for SynoGuardApp {
 impl SynoGuardApp {
     fn dashboard(&mut self, ui: &mut egui::Ui) {
         ui.heading("Infrastructure");
-        ui.label(egui::RichText::new("Live availability of your Synology devices").color(egui::Color32::GRAY));
+        ui.label(
+            egui::RichText::new("Live availability of your Synology devices")
+                .color(egui::Color32::GRAY),
+        );
         ui.add_space(12.0);
         if self.config.nodes.is_empty() {
             ui.group(|ui| {
                 ui.label("Серверы ещё не добавлены.");
-                if ui.button("Добавить первый сервер").clicked() { self.page = Page::Servers; }
+                if ui.button("Добавить первый сервер").clicked() {
+                    self.page = Page::Servers;
+                }
             });
         }
-        egui::Grid::new("node_grid").num_columns(2).spacing([12.0, 12.0]).show(ui, |ui| {
-            for node in &self.config.nodes {
-                let state = self.status.get(&node.address);
-                let online = state.map(|s| s.online).unwrap_or(false);
-                egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(10, 10, 10)).show(ui, |ui| {
-                    ui.set_min_width(300.0);
-                    ui.horizontal(|ui| {
-                        let color = if online { egui::Color32::from_rgb(0, 230, 118) } else { egui::Color32::from_rgb(255, 75, 75) };
-                        ui.label(egui::RichText::new("●").color(color).size(18.0));
-                        ui.heading(&node.name);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(if online { "ONLINE" } else if state.is_some() { "OFFLINE" } else { "WAITING" }).color(color).strong());
+        egui::Grid::new("node_grid")
+            .num_columns(2)
+            .spacing([12.0, 12.0])
+            .show(ui, |ui| {
+                for node in &self.config.nodes {
+                    let state = self.status.get(&node.address);
+                    let online = state.map(|s| s.online).unwrap_or(false);
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(10, 10, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(300.0);
+                            ui.horizontal(|ui| {
+                                let color = if online {
+                                    egui::Color32::from_rgb(0, 230, 118)
+                                } else {
+                                    egui::Color32::from_rgb(255, 75, 75)
+                                };
+                                ui.label(egui::RichText::new("●").color(color).size(18.0));
+                                ui.heading(&node.name);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(if online {
+                                                "ONLINE"
+                                            } else if state.is_some() {
+                                                "OFFLINE"
+                                            } else {
+                                                "WAITING"
+                                            })
+                                            .color(color)
+                                            .strong(),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(&node.address)
+                                    .monospace()
+                                    .color(egui::Color32::GRAY),
+                            );
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "Latency: {}",
+                                    state
+                                        .and_then(|s| s.latency_ms)
+                                        .map(|v| format!("{v} ms"))
+                                        .unwrap_or_else(|| "—".into())
+                                ));
+                                ui.separator();
+                                ui.label(format!(
+                                    "Last check: {}",
+                                    state.map(|s| s.checked_at.as_str()).unwrap_or("—")
+                                ));
+                            });
                         });
-                    });
-                    ui.label(egui::RichText::new(&node.address).monospace().color(egui::Color32::GRAY));
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Latency: {}",
-                            state.and_then(|s| s.latency_ms).map(|v| format!("{v} ms")).unwrap_or_else(|| "—".into())));
-                        ui.separator();
-                        ui.label(format!("Last check: {}", state.map(|s| s.checked_at.as_str()).unwrap_or("—")));
-                    });
-                });
-                ui.end_row();
-            }
-        });
+                    ui.end_row();
+                }
+            });
     }
 
     fn servers(&mut self, ui: &mut egui::Ui) {
         ui.heading("Manage servers");
-        ui.label(egui::RichText::new("Добавляй устройства по IP-адресу или имени в локальной сети.").color(egui::Color32::GRAY));
+        ui.label(
+            egui::RichText::new("Добавляй устройства по IP-адресу или имени в локальной сети.")
+                .color(egui::Color32::GRAY),
+        );
         ui.add_space(10.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(if self.editing.is_some() { "EDIT SERVER" } else { "ADD SERVER" });
+            ui.label(if self.editing.is_some() {
+                "EDIT SERVER"
+            } else {
+                "ADD SERVER"
+            });
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut self.name_input).hint_text("Primary NAS").desired_width(180.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.name_input)
+                        .hint_text("Primary NAS")
+                        .desired_width(180.0),
+                );
                 ui.label("Address");
-                ui.add(egui::TextEdit::singleline(&mut self.address_input).hint_text("192.168.1.100").desired_width(200.0));
-                if ui.button(if self.editing.is_some() { "Save changes" } else { "Add server" }).clicked() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.address_input)
+                        .hint_text("192.168.1.100")
+                        .desired_width(200.0),
+                );
+                if ui
+                    .button(if self.editing.is_some() {
+                        "Save changes"
+                    } else {
+                        "Add server"
+                    })
+                    .clicked()
+                {
                     self.add_or_update_server();
                 }
                 if self.editing.is_some() && ui.button("Cancel").clicked() {
-                    self.editing = None; self.name_input.clear(); self.address_input.clear();
+                    self.editing = None;
+                    self.name_input.clear();
+                    self.address_input.clear();
                 }
             });
             ui.separator();
@@ -345,11 +499,20 @@ impl SynoGuardApp {
                 ui.label("Timeout (sec)");
                 ui.add(egui::TextEdit::singleline(&mut self.timeout_input).desired_width(55.0));
                 if ui.button("Apply settings").clicked() {
-                    match (self.interval_input.parse::<u64>(), self.timeout_input.parse::<u64>()) {
+                    match (
+                        self.interval_input.parse::<u64>(),
+                        self.timeout_input.parse::<u64>(),
+                    ) {
                         (Ok(interval), Ok(timeout)) if interval > 0 && timeout > 0 => {
-                            self.config.interval_seconds = interval; self.config.timeout_seconds = timeout; self.persist();
+                            self.config.interval_seconds = interval;
+                            self.config.timeout_seconds = timeout;
+                            self.persist();
                         }
-                        _ => self.error = Some("Интервал и таймаут должны быть целыми числами больше нуля.".into()),
+                        _ => {
+                            self.error = Some(
+                                "Интервал и таймаут должны быть целыми числами больше нуля.".into(),
+                            )
+                        }
                     }
                 }
             });
@@ -359,15 +522,25 @@ impl SynoGuardApp {
         for (index, node) in nodes.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&node.name).strong());
-                ui.label(egui::RichText::new(&node.address).monospace().color(egui::Color32::GRAY));
+                ui.label(
+                    egui::RichText::new(&node.address)
+                        .monospace()
+                        .color(egui::Color32::GRAY),
+                );
                 if ui.button("Edit").clicked() {
-                    self.editing = Some(index); self.name_input = node.name.clone(); self.address_input = node.address.clone();
+                    self.editing = Some(index);
+                    self.name_input = node.name.clone();
+                    self.address_input = node.address.clone();
                 }
                 if ui.button("Remove").clicked() {
                     self.config.nodes.remove(index);
                     self.status.remove(&node.address);
                     self.persist();
-                    if self.editing == Some(index) { self.editing = None; self.name_input.clear(); self.address_input.clear(); }
+                    if self.editing == Some(index) {
+                        self.editing = None;
+                        self.name_input.clear();
+                        self.address_input.clear();
+                    }
                 }
             });
             ui.separator();
@@ -378,43 +551,77 @@ impl SynoGuardApp {
         ui.heading("Event log");
         ui.horizontal(|ui| {
             ui.label("Filter");
-            ui.add(egui::TextEdit::singleline(&mut self.filter_input).hint_text("server, address or message").desired_width(260.0));
-            if ui.button("Clear visible history").clicked() { self.events.clear(); }
-            ui.label(egui::RichText::new(format!("{} recent events", self.events.len())).color(egui::Color32::GRAY));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter_input)
+                    .hint_text("server, address or message")
+                    .desired_width(260.0),
+            );
+            if ui.button("Clear visible history").clicked() {
+                self.events.clear();
+            }
+            ui.label(
+                egui::RichText::new(format!("{} recent events", self.events.len()))
+                    .color(egui::Color32::GRAY),
+            );
         });
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             for event in &self.events {
-                let haystack = format!("{} {} {} {}", event.server, event.address, event.message, event.level).to_lowercase();
-                if !haystack.contains(&self.filter_input.to_lowercase()) { continue; }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    event.server, event.address, event.message, event.level
+                )
+                .to_lowercase();
+                if !haystack.contains(&self.filter_input.to_lowercase()) {
+                    continue;
+                }
                 let color = match event.level.as_str() {
                     "ERROR" => egui::Color32::from_rgb(255, 90, 90),
                     "WARN" => egui::Color32::from_rgb(255, 190, 60),
                     _ => egui::Color32::from_rgb(0, 210, 130),
                 };
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&event.timestamp).monospace().color(egui::Color32::GRAY));
+                    ui.label(
+                        egui::RichText::new(&event.timestamp)
+                            .monospace()
+                            .color(egui::Color32::GRAY),
+                    );
                     ui.label(egui::RichText::new(&event.level).strong().color(color));
                     ui.label(egui::RichText::new(&event.server).strong());
-                    ui.label(egui::RichText::new(&event.address).monospace().color(egui::Color32::GRAY));
+                    ui.label(
+                        egui::RichText::new(&event.address)
+                            .monospace()
+                            .color(egui::Color32::GRAY),
+                    );
                     ui.label(&event.message);
                 });
                 ui.separator();
             }
         });
-        ui.label(egui::RichText::new(format!("Полный журнал сохраняется в {LOG_FILE}")).small().color(egui::Color32::GRAY));
+        ui.label(
+            egui::RichText::new(format!("Полный журнал сохраняется в {LOG_FILE}"))
+                .small()
+                .color(egui::Color32::GRAY),
+        );
     }
 }
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt().with_env_filter("synoguard=info").with_target(false).init();
+    tracing_subscriber::fmt()
+        .with_env_filter("synoguard=info")
+        .with_target(false)
+        .init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([850.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("SynoGuard 2.0", options, Box::new(|_cc| Ok(Box::new(SynoGuardApp::new()))))
+    eframe::run_native(
+        "SynoGuard 2.0",
+        options,
+        Box::new(|_cc| Ok(Box::new(SynoGuardApp::new()))),
+    )
 }
 
 #[cfg(test)]
@@ -423,9 +630,14 @@ mod tests {
 
     #[test]
     fn accepts_valid_configuration() {
-        let config = Config { interval_seconds: 5, timeout_seconds: 2, nodes: vec![Node {
-            name: "NAS".into(), address: "192.168.1.10".into(),
-        }]};
+        let config = Config {
+            interval_seconds: 5,
+            timeout_seconds: 2,
+            nodes: vec![Node {
+                name: "NAS".into(),
+                address: "192.168.1.10".into(),
+            }],
+        };
         assert!(config.validate().is_ok());
     }
 
@@ -456,10 +668,20 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_addresses() {
-        let config = Config { interval_seconds: 5, timeout_seconds: 2, nodes: vec![
-            Node { name: "NAS".into(), address: "192.168.1.10".into() },
-            Node { name: "Backup".into(), address: "192.168.1.10".into() },
-        ]};
+        let config = Config {
+            interval_seconds: 5,
+            timeout_seconds: 2,
+            nodes: vec![
+                Node {
+                    name: "NAS".into(),
+                    address: "192.168.1.10".into(),
+                },
+                Node {
+                    name: "Backup".into(),
+                    address: "192.168.1.10".into(),
+                },
+            ],
+        };
         assert!(config.validate().unwrap_err().contains("уже добавлен"));
     }
 }
