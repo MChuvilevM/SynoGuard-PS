@@ -144,6 +144,7 @@ struct DsmDiskView {
     device: String,
     capacity: Option<String>,
     temperature: Option<String>,
+    power_on_hours: Option<u64>,
     attributes: Vec<dsm::SmartAttribute>,
 }
 
