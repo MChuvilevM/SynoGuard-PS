@@ -209,9 +209,11 @@ fn is_known_disk_identifier(name: &str) -> bool {
         return digits(suffix);
     }
     if let Some(suffix) = name.strip_prefix("sd") {
-        let letters = suffix.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-        return letters > 0
-            && suffix.chars().skip(letters).all(|c| c.is_ascii_digit());
+        let letters = suffix
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
+        return letters > 0 && suffix.chars().skip(letters).all(|c| c.is_ascii_digit());
     }
     if let Some(suffix) = name.strip_prefix("nvme") {
         if let Some((controller, namespace)) = suffix.split_once('n') {
