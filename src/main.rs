@@ -232,6 +232,7 @@ struct SynoGuardApp {
     timeout_input: String,
     filter_input: String,
     error: Option<String>,
+    notice: Option<String>,
     transition_started: Instant,
 }
 
@@ -262,6 +263,7 @@ impl SynoGuardApp {
             editing: None,
             filter_input: String::new(),
             error,
+            notice: None,
             transition_started: Instant::now(),
         }
     }
@@ -415,6 +417,10 @@ impl eframe::App for SynoGuardApp {
                 ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
                 ui.add_space(6.0);
             }
+            if let Some(message) = self.notice.clone() {
+                ui.colored_label(egui::Color32::from_rgb(0, 190, 130), message);
+                ui.add_space(6.0);
+            }
             match self.page {
                 Page::Dashboard => self.dashboard(ui),
                 Page::Servers => self.servers(ui),
@@ -487,6 +493,45 @@ impl SynoGuardApp {
                         ui.label(egui::RichText::new(value).size(25.0).strong());
                     });
             }
+        });
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new("Экспорт для 1С · JSON").strong()).clicked() {
+                let nodes: Vec<_> = self.config.nodes.iter().map(|node| {
+                    let state = self.status.get(&node.address);
+                    serde_json::json!({
+                        "name": node.name,
+                        "address": node.address,
+                        "availability": match state {
+                            Some(value) if value.online => "online",
+                            Some(_) => "offline",
+                            None => "unknown"
+                        },
+                        "latency_ms": state.and_then(|value| value.latency_ms),
+                        "checked_at": state.map(|value| value.checked_at.as_str())
+                    })
+                }).collect();
+                let snapshot = serde_json::json!({
+                    "application": "SynoGuard",
+                    "schema_version": 1,
+                    "generated_at": Local::now().to_rfc3339(),
+                    "monitoring_scope": "network_reachability_only",
+                    "smart_data_available": false,
+                    "nodes": nodes
+                });
+                match serde_json::to_string_pretty(&snapshot)
+                    .map_err(|error| error.to_string())
+                    .and_then(|json| fs::write("synoguard-1c.json", json).map_err(|error| error.to_string())) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.notice = Some("Снимок сохранён в synoguard-1c.json. Его можно прочитать из 1С.".into());
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.error = Some(format!("Не удалось экспортировать данные: {error}"));
+                    }
+                }
+            }
+            ui.label(egui::RichText::new("Формат обмена: JSON · BSL").small().color(egui::Color32::from_rgb(90, 160, 210)));
         });
         ui.add_space(8.0);
         if self.config.nodes.is_empty() {
