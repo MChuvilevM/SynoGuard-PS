@@ -1080,14 +1080,6 @@ impl SynoGuardApp {
                             } else {
                                 ui.label("Нет данных");
                             }
-                            if let Some(raw) = disk.power_on_hours_raw.as_deref() {
-                                ui.label(
-                                    egui::RichText::new(format!("RAW: {raw}"))
-                                        .small()
-                                        .monospace()
-                                        .color(egui::Color32::GRAY),
-                                );
-                            }
                         });
                         ui.label(raw("Reallocated_Sector_Ct"));
                         ui.label(raw("Current_Pending_Sector"));
@@ -1710,7 +1702,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_power_on_duration_values() {
-        for raw in ["", "unknown", "6612h+bad", "-1h", "12d"] {
+        for raw in ["", "unknown", "6612h+bad", "-1h", "12x"] {
             assert!(parse_power_on_time(raw).is_none(), "accepted {raw}");
         }
     }
