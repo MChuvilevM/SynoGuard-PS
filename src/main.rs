@@ -345,17 +345,26 @@ impl eframe::App for SynoGuardApp {
             visuals
         });
         ctx.style_mut(|style| {
-            style.spacing.button_padding = egui::vec2(14.0, 9.0);
-            style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            style.spacing.button_padding = egui::vec2(20.0, 14.0);
+            style.spacing.item_spacing = egui::vec2(14.0, 14.0);
             style.visuals.window_corner_radius = egui::CornerRadius::same(18);
-            style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(12);
-            style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(12);
-            style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(12);
-            style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(12);
-            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 48, 70);
+            style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(14);
+            style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(14);
+            style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(14);
+            style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(14);
+            style.visuals.widgets.inactive.bg_fill = if self.config.dark_theme {
+                egui::Color32::from_rgb(35, 48, 70)
+            } else {
+                egui::Color32::from_rgb(226, 235, 245)
+            };
             style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0, 145, 125);
             style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 190, 145);
-            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(225, 238, 250);
+            let foreground = if self.config.dark_theme {
+                egui::Color32::from_rgb(225, 238, 250)
+            } else {
+                egui::Color32::from_rgb(28, 43, 60)
+            };
+            style.visuals.widgets.inactive.fg_stroke.color = foreground;
             style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
             style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
         });
@@ -414,20 +423,23 @@ impl eframe::App for SynoGuardApp {
             if progress < 1.0 {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
-            ui.add_space(8.0 + (1.0 - progress) * 10.0);
-            if let Some(err) = self.error.clone() {
-                ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
-                ui.add_space(6.0);
-            }
-            if let Some(message) = self.notice.clone() {
-                ui.colored_label(egui::Color32::from_rgb(0, 190, 130), message);
-                ui.add_space(6.0);
-            }
-            match self.page {
-                Page::Dashboard => self.dashboard(ui),
-                Page::Servers => self.servers(ui),
-                Page::Events => self.event_log(ui),
-            }
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(1180.0);
+                ui.add_space(12.0 + (1.0 - progress) * 10.0);
+                if let Some(err) = self.error.clone() {
+                    ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err);
+                    ui.add_space(8.0);
+                }
+                if let Some(message) = self.notice.clone() {
+                    ui.colored_label(egui::Color32::from_rgb(0, 190, 130), message);
+                    ui.add_space(8.0);
+                }
+                match self.page {
+                    Page::Dashboard => self.dashboard(ui),
+                    Page::Servers => self.servers(ui),
+                    Page::Events => self.event_log(ui),
+                }
+            });
         });
     }
 }
@@ -490,15 +502,21 @@ impl SynoGuardApp {
                     .corner_radius(egui::CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_width(145.0);
-                        ui.label(egui::RichText::new(label).small().color(color).strong());
-                        ui.label(egui::RichText::new(value).size(25.0).strong());
+                        ui.set_min_width(205.0);
+                        ui.set_min_height(88.0);
+                        ui.label(egui::RichText::new(label).size(13.0).color(color).strong());
+                        let value_color = if self.config.dark_theme {
+                            egui::Color32::from_rgb(245, 249, 255)
+                        } else {
+                            egui::Color32::from_rgb(28, 43, 60)
+                        };
+                        ui.label(egui::RichText::new(value).size(32.0).strong().color(value_color));
                     });
             }
         });
         ui.horizontal(|ui| {
             if ui
-                .button(egui::RichText::new("Экспорт для 1С · JSON").strong())
+                .add_sized([230.0, 48.0], egui::Button::new(egui::RichText::new("Экспорт для 1С · JSON").size(15.0).strong()))
                 .clicked()
             {
                 let nodes: Vec<_> = self
@@ -587,7 +605,8 @@ impl SynoGuardApp {
                         .corner_radius(egui::CornerRadius::same(16))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
-                            ui.set_min_width(300.0);
+                            ui.set_min_width(360.0);
+                            ui.set_min_height(132.0);
                             ui.horizontal(|ui| {
                                 let color = if online {
                                     egui::Color32::from_rgb(0, 230, 118)
