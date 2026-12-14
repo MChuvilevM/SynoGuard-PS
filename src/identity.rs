@@ -212,9 +212,25 @@ pub fn apply_deco_snapshot(
     snapshot: &crate::deco::Snapshot,
     node_locations: &[crate::deco::DecoNodeLocation],
 ) {
-    let Some(client) = snapshot.clients.iter().find(|client| {
-        client.online && client.ip_address == ip.to_string()
-    }) else {
+    let expected_mac = identity.mac_address.as_deref().map(normalize_mac);
+    let client = snapshot
+        .clients
+        .iter()
+        .find(|client| {
+            client.online
+                && client.ip_address == ip.to_string()
+                && expected_mac
+                    .as_deref()
+                    .map_or(true, |mac| normalize_mac(&client.mac_address) == mac)
+        })
+        .or_else(|| {
+            expected_mac.as_deref().and_then(|mac| {
+                snapshot.clients.iter().find(|client| {
+                    client.online && normalize_mac(&client.mac_address) == mac
+                })
+            })
+        });
+    let Some(client) = client else {
         return;
     };
     identity.location_observed_at = Some(snapshot.captured_at.clone());
@@ -282,11 +298,11 @@ pub fn apply_deco_snapshot(
         .map(str::to_string);
     identity.location_source = Some(format!("TP-Link Deco · {}", node.name));
     identity.location_confidence = Some(if client.wire_type.eq_ignore_ascii_case("wireless") {
-        "Высокая".into()
+        "Mesh-узел Wi-Fi определён; зона ориентировочная".into()
     } else if client.wire_type.eq_ignore_ascii_case("wired") {
-        "Средняя".into()
+        "Узел Ethernet определён; физическое помещение не подтверждено".into()
     } else {
-        "Неизвестная".into()
+        "Узел Deco определён; физическое помещение неизвестно".into()
     });
 }
 
@@ -626,7 +642,65 @@ mod tests {
         assert_eq!(identity.floor.as_deref(), Some("2-й этаж"));
         assert_eq!(identity.room.as_deref(), Some("Коридор"));
         assert_eq!(identity.deco_node_name.as_deref(), Some("Second floor"));
-        assert_eq!(identity.location_confidence.as_deref(), Some("Высокая"));
+        assert_eq!(
+            identity.location_confidence.as_deref(),
+            Some("Mesh-узел Wi-Fi определён; зона ориентировочная")
+        );
+    }
+
+    #[test]
+    fn matches_deco_client_by_mac_when_dhcp_changed_its_ip() {
+        let snapshot = crate::deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![crate::deco::DecoNode {
+                device_id: Some("node-2".into()),
+                mac_address: "AA:BB:CC:DD:EE:02".into(),
+                name: "Upper floor".into(),
+                ip_address: "192.168.68.2".into(),
+                model: "Deco X10".into(),
+                hardware_version: "1.0".into(),
+                firmware_version: "1.4.0".into(),
+                role: "slave".into(),
+                online: true,
+                parent_device_id: None,
+            }],
+            clients: vec![crate::deco::DecoClient {
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: "192.168.68.99".into(),
+                name: "OFFICE-PC".into(),
+                online: true,
+                access_host: Some("node-2".into()),
+                wire_type: "wireless".into(),
+                connection_type: "band5".into(),
+                client_type: "pc".into(),
+                user_set_name: false,
+            }],
+        };
+        let mut identity = IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            hostname_source: Some("NetBIOS NBSTAT".into()),
+            mac_address: Some("00-11-22-33-44-55".into()),
+            ..IdentityInfo::default()
+        };
+        let locations = vec![crate::deco::DecoNodeLocation {
+            device_id: Some("node-2".into()),
+            mac_address: Some("AA:BB:CC:DD:EE:02".into()),
+            node_name: "Upper floor".into(),
+            floor: "2-й этаж".into(),
+            room: Some("Коридор".into()),
+        }];
+
+        apply_deco_snapshot(
+            "192.168.68.44".parse().unwrap(),
+            &mut identity,
+            &snapshot,
+            &locations,
+        );
+
+        assert_eq!(identity.mac_address.as_deref(), Some("00-11-22-33-44-55"));
+        assert_eq!(identity.deco_node_name.as_deref(), Some("Upper floor"));
+        assert_eq!(identity.floor.as_deref(), Some("2-й этаж"));
     }
 
     #[test]

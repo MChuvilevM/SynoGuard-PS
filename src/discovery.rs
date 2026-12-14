@@ -37,6 +37,9 @@ pub struct DiscoveredDevice {
     pub floor: Option<String>,
     pub room: Option<String>,
     pub location_confidence: Option<String>,
+    pub location_hint: Option<String>,
+    pub location_status: String,
+    pub location_observed_at: Option<String>,
     pub online: bool,
 }
 
@@ -56,6 +59,7 @@ struct HostProbe {
 pub fn scan(
     nas_nodes: &[(String, String)],
     deco_snapshot: Option<&deco::Snapshot>,
+    device_locations: &[identity::DeviceLocation],
     node_locations: &[deco::DecoNodeLocation],
 ) -> Result<Vec<DiscoveredDevice>, String> {
     let subnets = discover_local_subnets()?;
@@ -137,7 +141,6 @@ pub fn scan(
         if let Some(name) = nas_by_ip.get(ip) {
             device.display_name = name.clone();
             device.device_type = "Synology NAS".into();
-            continue;
         }
 
         if device.device_type == "Узел TP-Link Deco" {
@@ -146,56 +149,86 @@ pub fn scan(
                     node.ip_address.parse::<Ipv4Addr>().ok() == Some(*ip)
                 }) {
                     device.display_name = node.name.clone();
-                    if let Some(location) = node_locations.iter().find(|location| {
+                    device.deco_node_name = Some(node.name.clone());
+                    device.location_observed_at = Some(snapshot.captured_at.clone());
+                    let mapping = node_locations.iter().find(|location| {
                         location.mac_address.as_deref().is_some_and(|mac| {
                             deco::normalize_mac(mac) == deco::normalize_mac(&node.mac_address)
                         }) || location.device_id.as_deref().is_some_and(|id| {
                             node.device_id.as_deref() == Some(id)
                         })
-                    }) {
+                    });
+                    if let Some(location) = mapping {
                         device.floor = Some(location.floor.clone());
                         device.room = location.room.clone();
-                        device.location_confidence = Some("Подтверждено для Deco-узла".into());
+                        device.location_confidence =
+                            Some("Место назначено для самой Deco-точки".into());
+                        device.location_hint = Some(format_place(
+                            &location.floor,
+                            location.room.as_deref(),
+                        ));
+                        device.location_status =
+                            "Это сама mesh-точка; место взято из её сохранённой привязки.".into();
+                    } else {
+                        device.location_hint =
+                            Some(format!("Mesh-точка «{}»", node.name));
+                        device.location_status = "Найдена сама Deco-точка. Этаж и помещение для неё ещё не подписаны.".into();
                     }
+                } else {
+                    device.location_status = "Deco добавил устройство в список, но его узел не найден в текущем снимке.".into();
                 }
+            } else {
+                device.location_status = "Нет снимка Deco; место mesh-точки не подтверждено.".into();
             }
             continue;
         }
 
+        let mut resolved = identity::IdentityInfo {
+            hostname: device.hostname.clone(),
+            hostname_source: device.hostname_source.clone(),
+            mac_address: device.mac_address.clone(),
+            ..identity::IdentityInfo::default()
+        };
         if let Some(snapshot) = deco_snapshot {
-            let mut resolved = identity::IdentityInfo {
-                hostname: device.hostname.clone(),
-                mac_address: device.mac_address.clone(),
-                ..identity::IdentityInfo::default()
-            };
             identity::apply_deco_snapshot(
                 IpAddr::V4(*ip),
                 &mut resolved,
                 snapshot,
                 node_locations,
             );
-            device.hostname = resolved.hostname.clone();
-            if device.mac_address.is_none() {
-                device.mac_address = resolved.mac_address.clone();
-            }
-            device.deco_node_name = resolved.deco_node_name.clone();
-            device.connection_type = resolved.connection_type.clone();
-            device.floor = resolved.floor.clone();
-            device.room = resolved.room.clone();
-            device.location_confidence = resolved.location_confidence.clone();
+        }
+        identity::apply_locations(IpAddr::V4(*ip), &mut resolved, device_locations);
 
-            if let Some(client) = snapshot
-                .clients
-                .iter()
-                .find(|client| client.ip_address.parse::<Ipv4Addr>().ok() == Some(*ip))
-            {
+        device.hostname = resolved.hostname.clone();
+        device.hostname_source = resolved.hostname_source.clone();
+        if device.mac_address.is_none() {
+            device.mac_address = resolved.mac_address.clone();
+        }
+        device.deco_node_name = resolved.deco_node_name.clone();
+        device.connection_type = resolved.connection_type.clone();
+        device.floor = resolved.floor.clone();
+        device.room = resolved.room.clone();
+        device.location_confidence = resolved.location_confidence.clone();
+        device.location_observed_at = resolved.location_observed_at.clone();
+
+        if let Some(snapshot) = deco_snapshot {
+            let client = find_deco_client(
+                *ip,
+                device.mac_address.as_deref(),
+                snapshot,
+            );
+            if let Some(client) = client {
                 device.source = "TP-Link Deco + локальная сеть".into();
                 if device.hostname.is_none() && !client.name.trim().is_empty() {
                     device.display_name = client.name.clone();
                 }
-                device.device_type = format!("Клиент Deco · {}", client.client_type);
+                if device.device_type == "Неизвестное устройство" {
+                    device.device_type = format!("Клиент Deco · {}", client.client_type);
+                }
             }
         }
+
+        set_location_diagnostic(*ip, device, &resolved, deco_snapshot);
 
         if device.device_type == "Неизвестное устройство" {
             device.device_type = classify_device(device);
@@ -227,7 +260,147 @@ fn empty_device(ip: Ipv4Addr, source: &str) -> DiscoveredDevice {
         floor: None,
         room: None,
         location_confidence: None,
+        location_hint: None,
+        location_status: String::new(),
+        location_observed_at: None,
         online: true,
+    }
+}
+
+fn find_deco_client<'a>(
+    ip: Ipv4Addr,
+    mac_address: Option<&str>,
+    snapshot: &'a deco::Snapshot,
+) -> Option<&'a deco::DecoClient> {
+    let normalized_mac = mac_address.map(deco::normalize_mac);
+    snapshot
+        .clients
+        .iter()
+        .find(|client| {
+            client.online
+                && client.ip_address.parse::<Ipv4Addr>().ok() == Some(ip)
+                && normalized_mac
+                    .as_deref()
+                    .map_or(true, |mac| deco::normalize_mac(&client.mac_address) == mac)
+        })
+        .or_else(|| {
+            normalized_mac.as_deref().and_then(|mac| {
+                snapshot.clients.iter().find(|client| {
+                    client.online && deco::normalize_mac(&client.mac_address) == mac
+                })
+            })
+        })
+}
+
+fn connection_label(client: &deco::DecoClient) -> String {
+    let wire = client.wire_type.trim().to_ascii_lowercase();
+    let band = client.connection_type.trim().to_ascii_lowercase();
+    if wire == "wireless" {
+        let frequency = match band.as_str() {
+            "band2" | "2.4g" | "2.4ghz" => "2,4 ГГц",
+            "band5" | "5g" | "5ghz" => "5 ГГц",
+            "band6" | "6g" | "6ghz" => "6 ГГц",
+            _ => "",
+        };
+        if frequency.is_empty() {
+            "Wi-Fi".into()
+        } else {
+            format!("Wi-Fi · {frequency}")
+        }
+    } else if wire == "wired" {
+        "Ethernet".into()
+    } else if !client.wire_type.trim().is_empty() {
+        client.wire_type.clone()
+    } else if !client.connection_type.trim().is_empty() {
+        client.connection_type.clone()
+    } else {
+        "тип подключения не указан".into()
+    }
+}
+
+fn set_location_diagnostic(
+    ip: Ipv4Addr,
+    device: &mut DiscoveredDevice,
+    resolved: &identity::IdentityInfo,
+    snapshot: Option<&deco::Snapshot>,
+) {
+    let deco_client = snapshot.and_then(|snapshot| {
+        find_deco_client(ip, device.mac_address.as_deref(), snapshot)
+    });
+    if let (Some(snapshot), Some(client)) = (snapshot, deco_client) {
+        device.connection_type = Some(connection_label(client));
+        device.location_observed_at = Some(snapshot.captured_at.clone());
+    }
+
+    if let Some(floor) = resolved.floor.as_deref().filter(|floor| !floor.trim().is_empty()) {
+        device.location_hint = Some(format_place(floor, resolved.room.as_deref()));
+        let source = resolved
+            .location_source
+            .clone()
+            .unwrap_or_else(|| "Место подтверждено сохранённой привязкой.".into());
+        device.location_status = if source.starts_with("TP-Link Deco") {
+            match device.connection_type.as_deref() {
+                Some(link) => format!("{source} · подключение: {link}"),
+                None => source,
+            }
+        } else {
+            source
+        };
+        return;
+    }
+
+    let Some(snapshot) = snapshot else {
+        device.location_hint = Some("Точка подключения недоступна без Deco".into());
+        device.location_status =
+            "Deco не подключён. Локальный поиск определяет IP/MAC, но не физическое место.".into();
+        return;
+    };
+
+    let Some(client) = deco_client else {
+        device.location_hint = Some("Место не определено".into());
+        device.location_status =
+            "Устройство не найдено среди активных клиентов Deco; проверьте VLAN, гостевую сеть или доступность клиента.".into();
+        return;
+    };
+
+    let link = connection_label(client);
+
+    let Some(access_host) = client.access_host.as_deref().filter(|value| !value.trim().is_empty()) else {
+        device.location_hint = Some(format!("Клиент Deco · {link}"));
+        device.location_status =
+            "Deco видит устройство, но не вернул access_host — конкретный mesh-узел не определён.".into();
+        return;
+    };
+
+    let node = snapshot.nodes.iter().find(|node| {
+        node.device_id.as_deref().is_some_and(|id| id == access_host)
+            || deco::normalize_mac(&node.mac_address) == deco::normalize_mac(access_host)
+    });
+    let Some(node) = node else {
+        device.location_hint = Some(format!("Клиент Deco · {link}"));
+        device.location_status =
+            "Deco вернул идентификатор точки подключения, но соответствующий узел отсутствует в снимке.".into();
+        return;
+    };
+
+    device.deco_node_name = Some(node.name.clone());
+    device.location_hint = Some(format!("Узел Deco «{}» · {link}", node.name));
+    if client.wire_type.eq_ignore_ascii_case("wired") {
+        device.location_status =
+            "Mesh-узел определён. Для Ethernet за неуправляемым коммутатором фактическое помещение может отличаться.".into();
+    } else if client.wire_type.eq_ignore_ascii_case("wireless") {
+        device.location_status =
+            "Mesh-узел определён по данным Deco. Это ориентир зоны покрытия, а не точная позиция устройства.".into();
+    } else {
+        device.location_status =
+            "Mesh-узел определён, но тип соединения Deco не уточнил.".into();
+    }
+}
+
+fn format_place(floor: &str, room: Option<&str>) -> String {
+    match room.map(str::trim).filter(|room| !room.is_empty()) {
+        Some(room) => format!("{floor} · {room}"),
+        None => floor.to_string(),
     }
 }
 
@@ -583,6 +756,161 @@ fn subnet_hosts(subnet: Subnet) -> (Vec<Ipv4Addr>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_snapshot(access_host: Option<&str>) -> deco::Snapshot {
+        deco::Snapshot {
+            captured_at: "2026-12-14T12:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![deco::DecoNode {
+                device_id: Some("node-2".into()),
+                mac_address: "AA:BB:CC:DD:EE:02".into(),
+                name: "Bedroom".into(),
+                ip_address: "192.168.68.2".into(),
+                model: "Deco X10".into(),
+                hardware_version: "1.0".into(),
+                firmware_version: "1.4.0".into(),
+                role: "slave".into(),
+                online: true,
+                parent_device_id: None,
+            }],
+            clients: vec![deco::DecoClient {
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: "192.168.68.44".into(),
+                name: "OFFICE-PC".into(),
+                online: true,
+                access_host: access_host.map(str::to_string),
+                wire_type: "wireless".into(),
+                connection_type: "band5".into(),
+                client_type: "pc".into(),
+                user_set_name: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn shows_deco_node_as_location_without_manual_floor_mapping() {
+        let ip = "192.168.68.44".parse().unwrap();
+        let snapshot = sample_snapshot(Some("node-2"));
+        let mut device = empty_device(ip, "TP-Link Deco");
+        device.mac_address = Some("00:11:22:33:44:55".into());
+        let mut resolved = identity::IdentityInfo {
+            mac_address: device.mac_address.clone(),
+            ..identity::IdentityInfo::default()
+        };
+
+        identity::apply_deco_snapshot(IpAddr::V4(ip), &mut resolved, &snapshot, &[]);
+        device.deco_node_name = resolved.deco_node_name.clone();
+        set_location_diagnostic(ip, &mut device, &resolved, Some(&snapshot));
+
+        assert_eq!(device.deco_node_name.as_deref(), Some("Bedroom"));
+        assert_eq!(
+            device.location_hint.as_deref(),
+            Some("Узел Deco «Bedroom» · Wi-Fi · 5 ГГц")
+        );
+        assert!(device.location_status.contains("ориентир зоны покрытия"));
+        assert_eq!(
+            device.location_observed_at.as_deref(),
+            Some("2026-12-14T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn explains_when_deco_does_not_return_access_host() {
+        let ip = "192.168.68.44".parse().unwrap();
+        let snapshot = sample_snapshot(None);
+        let mut device = empty_device(ip, "TP-Link Deco");
+        device.mac_address = Some("00:11:22:33:44:55".into());
+        let resolved = identity::IdentityInfo {
+            mac_address: device.mac_address.clone(),
+            ..identity::IdentityInfo::default()
+        };
+
+        set_location_diagnostic(ip, &mut device, &resolved, Some(&snapshot));
+
+        assert_eq!(
+            device.location_hint.as_deref(),
+            Some("Клиент Deco · Wi-Fi · 5 ГГц")
+        );
+        assert!(device.location_status.contains("access_host"));
+    }
+
+    #[test]
+    fn explains_when_access_host_does_not_match_a_mesh_node() {
+        let ip = "192.168.68.44".parse().unwrap();
+        let mut snapshot = sample_snapshot(Some("node-missing"));
+        snapshot.nodes.clear();
+        let mut device = empty_device(ip, "TP-Link Deco");
+        device.mac_address = Some("00:11:22:33:44:55".into());
+        let resolved = identity::IdentityInfo {
+            mac_address: device.mac_address.clone(),
+            ..identity::IdentityInfo::default()
+        };
+
+        set_location_diagnostic(ip, &mut device, &resolved, Some(&snapshot));
+
+        assert_eq!(
+            device.location_hint.as_deref(),
+            Some("Клиент Deco · Wi-Fi · 5 ГГц")
+        );
+        assert!(device.location_status.contains("отсутствует в снимке"));
+    }
+
+    #[test]
+    fn explains_when_deco_is_not_connected() {
+        let ip = "192.168.1.40".parse().unwrap();
+        let mut device = empty_device(ip, "Ping");
+        set_location_diagnostic(
+            ip,
+            &mut device,
+            &identity::IdentityInfo::default(),
+            None,
+        );
+
+        assert!(device.location_hint.as_deref().unwrap().contains("без Deco"));
+        assert!(device.location_status.contains("не подключён"));
+    }
+
+    #[test]
+    fn applies_manual_location_to_discovered_device() {
+        let ip = "192.168.68.44".parse().unwrap();
+        let mut device = empty_device(ip, "ARP");
+        device.mac_address = Some("00:11:22:33:44:55".into());
+        let mut resolved = identity::IdentityInfo {
+            mac_address: device.mac_address.clone(),
+            ..identity::IdentityInfo::default()
+        };
+        let locations = vec![identity::DeviceLocation {
+            mac_address: Some("00-11-22-33-44-55".into()),
+            ip_address: None,
+            hostname: None,
+            floor: "2-й этаж".into(),
+            room: Some("Кабинет".into()),
+        }];
+
+        identity::apply_locations(IpAddr::V4(ip), &mut resolved, &locations);
+        set_location_diagnostic(ip, &mut device, &resolved, None);
+
+        assert_eq!(
+            device.location_hint.as_deref(),
+            Some("2-й этаж · Кабинет")
+        );
+        assert!(device.location_status.contains("по MAC"));
+    }
+
+    #[test]
+    fn matches_deco_client_by_mac_when_ip_changed() {
+        let mut snapshot = sample_snapshot(Some("node-2"));
+        snapshot.clients[0].ip_address = "192.168.68.99".into();
+        let found = find_deco_client(
+            "192.168.68.44".parse().unwrap(),
+            Some("00-11-22-33-44-55"),
+            &snapshot,
+        );
+        assert_eq!(
+            found.map(|client| client.ip_address.as_str()),
+            Some("192.168.68.99")
+        );
+    }
 
     #[test]
     fn parses_windows_neighbor_table() {
