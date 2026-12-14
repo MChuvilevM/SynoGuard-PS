@@ -429,7 +429,7 @@ fn parse_clients(payload: &Value) -> Vec<DecoClient> {
             mac_address,
             ip_address,
             name: decode_label(client, "name"),
-            online: client.get("online").and_then(Value::as_bool).unwrap_or(false),
+            online: read_bool(client, "online"),
             access_host: optional_string(client, "access_host"),
             wire_type: read_string(client, "wire_type"),
             connection_type: read_string(client, "connection_type"),
