@@ -224,7 +224,7 @@ struct Session {
     token: String,
 }
 
-fn validate_private_host(host: &str) -> Result<Ipv4Addr, String> {
+pub fn validate_private_host(host: &str) -> Result<Ipv4Addr, String> {
     let address: IpAddr = host.trim().parse().map_err(|_| {
         "адрес главного Deco должен быть локальным IPv4, например 192.168.68.1.".to_string()
     })?;
