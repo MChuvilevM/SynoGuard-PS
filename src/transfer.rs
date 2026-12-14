@@ -4,6 +4,7 @@
 //! Log Center по TCP syslog. Принимаются только сообщения от NAS,
 //! перечисленных в настройках SynoGuard.
 
+use crate::identity;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +18,7 @@ use std::{
 };
 
 const TRANSFER_LOG_FILE: &str = "synoguard-transfers.jsonl";
+const IDENTITY_LOG_FILE: &str = "synoguard-device-identities.jsonl";
 const MAX_SYSLOG_MESSAGE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +27,9 @@ pub struct Settings {
     pub enabled: bool,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Explicit MAC/IP/hostname to floor and room mappings.
+    #[serde(default)]
+    pub device_locations: Vec<identity::DeviceLocation>,
 }
 
 impl Default for Settings {
@@ -32,6 +37,7 @@ impl Default for Settings {
         Self {
             enabled: false,
             port: default_port(),
+            device_locations: Vec::new(),
         }
     }
 }
@@ -54,8 +60,25 @@ pub struct TransferEvent {
     pub nas_address: String,
     /// IP компьютера-клиента из поля IP в SMB Transfer Log.
     pub source_ip: String,
-    /// Имя компьютера из обратной DNS-записи, если она существует.
+    /// Имя Windows-компьютера, если его удалось определить.
+    #[serde(default)]
     pub source_host: Option<String>,
+    /// Источник подтверждённого имени: NBSTAT либо проверенный DNS.
+    #[serde(default)]
+    pub hostname_source: Option<String>,
+    /// MAC-адрес компьютера, полученный из NBSTAT.
+    #[serde(default)]
+    pub source_mac: Option<String>,
+    /// Примерный этаж/помещение только при наличии явной сетевой привязки.
+    #[serde(default)]
+    pub floor: Option<String>,
+    #[serde(default)]
+    pub room: Option<String>,
+    #[serde(default)]
+    pub location_source: Option<String>,
+    /// Имя ещё устанавливается в фоновой задаче.
+    #[serde(default)]
+    pub identity_pending: bool,
     pub user: String,
     pub protocol: String,
     pub operation: String,
@@ -71,6 +94,10 @@ pub struct TransferEvent {
 #[derive(Debug)]
 pub enum Message {
     Event(TransferEvent),
+    IdentityResolved {
+        source_ip: String,
+        identity: identity::IdentityInfo,
+    },
     Status(String),
 }
 
@@ -85,7 +112,11 @@ fn monitor_loop(
     config_rx: Receiver<ListenerConfig>,
     tx: Sender<Message>,
 ) {
+    let (identity_resolver, identity_rx) = identity::Resolver::start();
+
     loop {
+        drain_identity_resolutions(&identity_rx, &config.settings.device_locations, &tx);
+
         while let Ok(updated) = config_rx.try_recv() {
             config = updated;
         }
@@ -153,6 +184,8 @@ fn monitor_loop(
         let active_config = config.clone();
 
         loop {
+            drain_identity_resolutions(&identity_rx, &config.settings.device_locations, &tx);
+
             while let Ok(updated) = config_rx.try_recv() {
                 config = updated;
             }
@@ -165,7 +198,11 @@ fn monitor_loop(
                     if allowed_nas.contains(&peer.ip()) {
                         let sender = tx.clone();
                         let nas_ip = peer.ip();
-                        thread::spawn(move || handle_connection(stream, nas_ip, sender));
+                        let resolver = identity_resolver.clone();
+                        let locations = active_config.settings.device_locations.clone();
+                        thread::spawn(move || {
+                            handle_connection(stream, nas_ip, sender, resolver, locations)
+                        });
                     }
                     // Неизвестные отправители игнорируются без сохранения их данных.
                 }
@@ -185,6 +222,56 @@ fn monitor_loop(
     let _ = tx.send(Message::Status("Приём журнала передач остановлен.".into()));
 }
 
+fn drain_identity_resolutions(
+    identity_rx: &Receiver<identity::Resolution>,
+    locations: &[identity::DeviceLocation],
+    tx: &Sender<Message>,
+) {
+    while let Ok(resolution) = identity_rx.try_recv() {
+        let mut resolved_identity = resolution.identity;
+        identity::apply_locations(resolution.ip, &mut resolved_identity, locations);
+
+        if let Err(error) = append_identity_snapshot(resolution.ip, &resolved_identity) {
+            let _ = tx.send(Message::Status(format!(
+                "Не удалось записать сведения об устройстве: {error}"
+            )));
+        }
+
+        let _ = tx.send(Message::IdentityResolved {
+            source_ip: resolution.ip.to_string(),
+            identity: resolved_identity,
+        });
+    }
+}
+
+#[derive(Serialize)]
+struct IdentitySnapshot<'a> {
+    resolved_at: String,
+    source_ip: String,
+    #[serde(flatten)]
+    identity: &'a identity::IdentityInfo,
+}
+
+fn append_identity_snapshot(
+    ip: IpAddr,
+    device_identity: &identity::IdentityInfo,
+) -> Result<(), String> {
+    let snapshot = IdentitySnapshot {
+        resolved_at: Local::now().to_rfc3339(),
+        source_ip: ip.to_string(),
+        identity: device_identity,
+    };
+    let json = serde_json::to_string(&snapshot)
+        .map_err(|error| format!("ошибка сериализации сведений об устройстве: {error}"))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(IDENTITY_LOG_FILE)
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{json}").map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())
+}
+
 fn resolve_nas_addresses(addresses: &[String]) -> HashSet<IpAddr> {
     let mut result = HashSet::new();
     for address in addresses {
@@ -199,7 +286,13 @@ fn resolve_nas_addresses(addresses: &[String]) -> HashSet<IpAddr> {
     result
 }
 
-fn handle_connection(mut stream: TcpStream, nas_ip: IpAddr, tx: Sender<Message>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    nas_ip: IpAddr,
+    tx: Sender<Message>,
+    resolver: identity::Resolver,
+    locations: Vec<identity::DeviceLocation>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut pending = Vec::new();
     let mut chunk = [0_u8; 8192];
@@ -208,7 +301,7 @@ fn handle_connection(mut stream: TcpStream, nas_ip: IpAddr, tx: Sender<Message>)
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if !pending.is_empty() {
-                    process_line(&pending, nas_ip, &tx);
+                    process_line(&pending, nas_ip, &tx, &resolver, &locations);
                 }
                 break;
             }
@@ -225,7 +318,7 @@ fn handle_connection(mut stream: TcpStream, nas_ip: IpAddr, tx: Sender<Message>)
 
                 while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = pending.drain(..=newline).collect();
-                    process_line(&line, nas_ip, &tx);
+                    process_line(&line, nas_ip, &tx, &resolver, &locations);
                 }
             }
             Err(error)
@@ -238,7 +331,7 @@ fn handle_connection(mut stream: TcpStream, nas_ip: IpAddr, tx: Sender<Message>)
             }
             Err(_) => {
                 if !pending.is_empty() {
-                    process_line(&pending, nas_ip, &tx);
+                    process_line(&pending, nas_ip, &tx, &resolver, &locations);
                 }
                 break;
             }
@@ -246,7 +339,13 @@ fn handle_connection(mut stream: TcpStream, nas_ip: IpAddr, tx: Sender<Message>)
     }
 }
 
-fn process_line(line: &[u8], nas_ip: IpAddr, tx: &Sender<Message>) {
+fn process_line(
+    line: &[u8],
+    nas_ip: IpAddr,
+    tx: &Sender<Message>,
+    resolver: &identity::Resolver,
+    locations: &[identity::DeviceLocation],
+) {
     let raw = String::from_utf8_lossy(line);
     let raw = raw.trim();
     if raw.is_empty() {
@@ -262,9 +361,21 @@ fn process_line(line: &[u8], nas_ip: IpAddr, tx: &Sender<Message>) {
         .map(|(_, rest)| rest)
         .unwrap_or(raw);
 
-    let Some(event) = parse_synology_smb_event(message, nas_ip) else {
+    let Some(mut event) = parse_synology_smb_event(message, nas_ip) else {
         return;
     };
+
+    let client_ip = match event.source_ip.parse::<IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => return,
+    };
+
+    if let Some(mut device_identity) = resolver.lookup_or_request(client_ip) {
+        identity::apply_locations(client_ip, &mut device_identity, locations);
+        apply_identity(&mut event, &device_identity);
+    } else {
+        event.identity_pending = true;
+    }
 
     if let Err(error) = append_event(&event) {
         let _ = tx.send(Message::Status(format!(
@@ -272,6 +383,16 @@ fn process_line(line: &[u8], nas_ip: IpAddr, tx: &Sender<Message>) {
         )));
     }
     let _ = tx.send(Message::Event(event));
+}
+
+pub fn apply_identity(event: &mut TransferEvent, device_identity: &identity::IdentityInfo) {
+    event.source_host = device_identity.hostname.clone();
+    event.hostname_source = device_identity.hostname_source.clone();
+    event.source_mac = device_identity.mac_address.clone();
+    event.floor = device_identity.floor.clone();
+    event.room = device_identity.room.clone();
+    event.location_source = device_identity.location_source.clone();
+    event.identity_pending = false;
 }
 
 fn append_event(event: &TransferEvent) -> Result<(), String> {
@@ -298,9 +419,12 @@ pub fn parse_synology_smb_event(raw: &str, nas_ip: IpAddr) -> Option<TransferEve
     let (user, source_ip) = rest.split_once(", IP: ")?;
 
     let source_ip = source_ip.trim();
-    let parsed_source_ip = source_ip.parse::<IpAddr>().ok()?;
+    source_ip.parse::<IpAddr>().ok()?;
     let (path, destination_path) = match path_value.split_once(" -> ") {
-        Some((source, destination)) => (source.trim().to_string(), Some(destination.trim().to_string())),
+        Some((source, destination)) => (
+            source.trim().to_string(),
+            Some(destination.trim().to_string()),
+        ),
         None => (path_value.trim().to_string(), None),
     };
 
@@ -308,16 +432,17 @@ pub fn parse_synology_smb_event(raw: &str, nas_ip: IpAddr) -> Option<TransferEve
         return None;
     }
 
-    let source_host = dns_lookup::lookup_addr(&parsed_source_ip)
-        .ok()
-        .map(|hostname| hostname.trim_end_matches('.').to_string())
-        .filter(|hostname| !hostname.is_empty());
-
     Some(TransferEvent {
         received_at: Local::now().to_rfc3339(),
         nas_address: nas_ip.to_string(),
         source_ip: source_ip.to_string(),
-        source_host,
+        source_host: None,
+        hostname_source: None,
+        source_mac: None,
+        floor: None,
+        room: None,
+        location_source: None,
+        identity_pending: false,
         user: user.trim().to_string(),
         protocol: "SMB".into(),
         operation: operation.trim().to_ascii_lowercase(),
@@ -395,6 +520,7 @@ mod tests {
         assert_eq!(event.source_ip, "192.168.1.44");
         assert_eq!(event.size_bytes, Some(1751));
         assert_eq!(event.nas_address, "192.168.1.20");
+        assert!(event.source_host.is_none());
     }
 
     #[test]
@@ -403,7 +529,10 @@ mod tests {
         let event = parse_synology_smb_event(raw, "192.168.1.20".parse().unwrap()).unwrap();
 
         assert_eq!(event.path, "/share/old name.txt");
-        assert_eq!(event.destination_path.as_deref(), Some("/share/new name.txt"));
+        assert_eq!(
+            event.destination_path.as_deref(),
+            Some("/share/new name.txt")
+        );
     }
 
     #[test]
@@ -424,6 +553,28 @@ mod tests {
 
         let invalid = "NAS WinFileService Event: write, Path: /share/file, File/Folder: File, Size: 1 KB, User: alex, IP: unknown";
         assert!(parse_synology_smb_event(invalid, "192.168.1.20".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn applies_resolved_identity_to_transfer_event() {
+        let raw = "Sep 15 22:49:45 192.168.1.20 Sep 15 22:49:45 NAS WinFileService Event: write, Path: /share/file, File/Folder: File, Size: 1 KB, User: alex, IP: 192.168.1.44";
+        let mut event =
+            parse_synology_smb_event(raw, "192.168.1.20".parse().unwrap()).unwrap();
+        let device_identity = identity::IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            hostname_source: Some("NetBIOS NBSTAT".into()),
+            mac_address: Some("00:11:22:33:44:55".into()),
+            floor: Some("2-й этаж".into()),
+            room: Some("Кабинет".into()),
+            location_source: Some("Ручная привязка по MAC".into()),
+        };
+
+        apply_identity(&mut event, &device_identity);
+
+        assert_eq!(event.source_host.as_deref(), Some("OFFICE-PC"));
+        assert_eq!(event.source_mac.as_deref(), Some("00:11:22:33:44:55"));
+        assert_eq!(event.floor.as_deref(), Some("2-й этаж"));
+        assert!(!event.identity_pending);
     }
 
     #[test]

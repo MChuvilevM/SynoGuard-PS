@@ -1,5 +1,6 @@
 mod bsl;
 mod dsm;
+mod identity;
 mod transfer;
 
 use chrono::Local;
@@ -771,6 +772,7 @@ struct SynoGuardApp {
     transfer_tx: Sender<transfer::ListenerConfig>,
     transfer_rx: Receiver<transfer::Message>,
     transfer_events: VecDeque<transfer::TransferEvent>,
+    resolved_identities: HashMap<String, identity::IdentityInfo>,
     transfer_status: String,
     transfer_port_input: String,
     transfer_filter_input: String,
@@ -823,6 +825,7 @@ impl SynoGuardApp {
             transfer_tx,
             transfer_rx,
             transfer_events: VecDeque::new(),
+            resolved_identities: HashMap::new(),
             transfer_status: "Приём журнала передач выключен.".into(),
             transfer_port_input,
             transfer_filter_input: String::new(),
@@ -878,11 +881,24 @@ impl SynoGuardApp {
         }
         while let Ok(message) = self.transfer_rx.try_recv() {
             match message {
-                transfer::Message::Event(event) => {
+                transfer::Message::Event(mut event) => {
+                    if event.identity_pending {
+                        if let Some(identity) = self.resolved_identities.get(&event.source_ip) {
+                            transfer::apply_identity(&mut event, identity);
+                        }
+                    }
                     self.transfer_events.push_front(event);
                     while self.transfer_events.len() > MAX_EVENTS {
                         self.transfer_events.pop_back();
                     }
+                }
+                transfer::Message::IdentityResolved { source_ip, identity } => {
+                    for event in &mut self.transfer_events {
+                        if event.source_ip == source_ip && event.identity_pending {
+                            transfer::apply_identity(event, &identity);
+                        }
+                    }
+                    self.resolved_identities.insert(source_ip, identity);
                 }
                 transfer::Message::Status(status) => self.transfer_status = status,
             }
@@ -1512,14 +1528,16 @@ impl SynoGuardApp {
 
                             for event in &self.transfer_events {
                                 let search = format!(
-                                    "{} {} {} {} {} {} {}",
+                                    "{} {} {} {} {} {} {} {} {}",
                                     event.source_host.as_deref().unwrap_or(""),
+                                    event.source_mac.as_deref().unwrap_or(""),
+                                    event.floor.as_deref().unwrap_or(""),
+                                    event.room.as_deref().unwrap_or(""),
                                     event.source_ip,
                                     event.user,
                                     event.operation,
                                     event.path,
                                     event.destination_path.as_deref().unwrap_or(""),
-                                    event.nas_address,
                                 )
                                 .to_lowercase();
                                 if !search.contains(&self.transfer_filter_input.to_lowercase()) {
@@ -1532,9 +1550,38 @@ impl SynoGuardApp {
                                         .monospace(),
                                 );
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        event.source_host.as_deref().unwrap_or("Имя не определено"),
-                                    );
+                                    ui.label(if let Some(hostname) = event.source_host.as_deref() {
+                                        hostname
+                                    } else if event.identity_pending {
+                                        "Определяем имя компьютера…"
+                                    } else {
+                                        "Имя не определено"
+                                    });
+                                    if let Some(floor) = event.floor.as_deref() {
+                                        let place = event.room.as_deref()
+                                            .map(|room| format!("{floor} · {room}"))
+                                            .unwrap_or_else(|| floor.to_string());
+                                        ui.label(
+                                            egui::RichText::new(place)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(90, 170, 220)),
+                                        );
+                                    }
+                                    if let Some(mac) = event.source_mac.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(format!("MAC {mac}"))
+                                                .small()
+                                                .monospace()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
+                                    if let Some(source) = event.hostname_source.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(source)
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
                                     ui.label(
                                         egui::RichText::new(&event.protocol)
                                             .small()

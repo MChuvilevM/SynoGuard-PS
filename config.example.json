@@ -13,6 +13,7 @@
   ],
   "transfer_monitor": {
     "enabled": false,
-    "port": 5514
+    "port": 5514,
+    "device_locations": []
   }
 }
