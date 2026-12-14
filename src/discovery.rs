@@ -798,7 +798,7 @@ mod tests {
             ..identity::IdentityInfo::default()
         };
 
-        identity::apply_deco_snapshot(ip, &mut resolved, &snapshot, &[]);
+        identity::apply_deco_snapshot(IpAddr::V4(ip), &mut resolved, &snapshot, &[]);
         device.deco_node_name = resolved.deco_node_name.clone();
         set_location_diagnostic(ip, &mut device, &resolved, Some(&snapshot));
 
@@ -887,7 +887,7 @@ mod tests {
             room: Some("Кабинет".into()),
         }];
 
-        identity::apply_locations(ip, &mut resolved, &locations);
+        identity::apply_locations(IpAddr::V4(ip), &mut resolved, &locations);
         set_location_diagnostic(ip, &mut device, &resolved, None);
 
         assert_eq!(

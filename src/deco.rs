@@ -647,7 +647,7 @@ mod tests {
         };
         let missing = DecoClient {
             access_host: None,
-            ..by_id
+            ..by_id.clone()
         };
 
         assert!(client_attached_to_node(&by_id, &node));
