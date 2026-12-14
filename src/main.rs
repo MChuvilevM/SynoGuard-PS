@@ -2048,6 +2048,13 @@ impl SynoGuardApp {
                                                 .color(egui::Color32::from_rgb(90, 170, 220)),
                                         );
                                     }
+                                    if let Some(observed_at) = event.location_observed_at.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(format!("Снимок Deco: {observed_at}"))
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
                                     ui.label(
                                         egui::RichText::new(&event.protocol)
                                             .small()
