@@ -259,7 +259,7 @@ fn monitor_loop(
             config.settings.port,
             allowed_nas.len()
         )));
-        let mut active_config = config.clone();
+        let active_config = config.clone();
 
         loop {
             drain_identity_resolutions(
