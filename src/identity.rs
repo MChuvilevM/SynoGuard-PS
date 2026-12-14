@@ -194,6 +194,7 @@ pub fn apply_locations(ip: IpAddr, identity: &mut IdentityInfo, locations: &[Dev
             } else {
                 "Ручная привязка по IP".into()
             });
+            identity.location_confidence = Some("Подтверждено вручную".into());
         }
     }
 }
@@ -723,5 +724,9 @@ mod tests {
         assert_eq!(identity.floor.as_deref(), Some("2-й этаж"));
         assert_eq!(identity.room.as_deref(), Some("Кабинет"));
         assert_eq!(identity.location_source.as_deref(), Some("Ручная привязка по MAC"));
+        assert_eq!(
+            identity.location_confidence.as_deref(),
+            Some("Подтверждено вручную")
+        );
     }
 }
