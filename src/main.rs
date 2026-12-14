@@ -1,5 +1,6 @@
 mod bsl;
 mod dsm;
+mod deco;
 mod identity;
 mod transfer;
 
@@ -118,6 +119,30 @@ impl Config {
             let has_hostname = location.hostname.as_deref().is_some_and(|value| !value.trim().is_empty());
             if !has_mac && !has_ip && !has_hostname {
                 return Err("У сетевой привязки должен быть корректный MAC, IP или hostname.".into());
+            }
+        }
+
+        let deco_settings = &self.transfer_monitor.deco;
+        if !deco_settings.host.trim().is_empty() {
+            deco::validate_private_host(&deco_settings.host)?;
+            if deco_settings.account_email.trim().is_empty() {
+                return Err("Укажите TP-Link account email для подключения к Deco.".into());
+            }
+            if deco_settings.poll_interval_seconds < 30 {
+                return Err("Интервал опроса Deco должен быть не меньше 30 секунд.".into());
+            }
+        } else if !deco_settings.account_email.trim().is_empty() {
+            return Err("Укажите локальный IP главного Deco.".into());
+        }
+
+        for location in &deco_settings.node_locations {
+            if location.node_name.trim().is_empty() || location.floor.trim().is_empty() {
+                return Err("Для каждого узла Deco укажите имя и этаж.".into());
+            }
+            let valid_mac = location.mac_address.as_deref().is_some_and(|value| normalize_mac(value).len() == 17);
+            let has_device_id = location.device_id.as_deref().is_some_and(|value| !value.trim().is_empty());
+            if !valid_mac && !has_device_id {
+                return Err("Привязке этажа Deco нужен MAC узла или его device_id.".into());
             }
         }
         Ok(())
@@ -797,6 +822,14 @@ struct SynoGuardApp {
     transfer_tx: Sender<transfer::ListenerConfig>,
     transfer_rx: Receiver<transfer::Message>,
     transfer_events: VecDeque<transfer::TransferEvent>,
+    deco_tx: Sender<deco::Message>,
+    deco_rx: Receiver<deco::Message>,
+    deco_stop_tx: Option<Sender<()>>,
+    deco_snapshot: Option<deco::Snapshot>,
+    deco_password_input: String,
+    deco_status: String,
+    deco_node_floor_inputs: HashMap<String, String>,
+    deco_node_room_inputs: HashMap<String, String>,
     resolved_identities: HashMap<String, (Instant, identity::IdentityInfo)>,
     transfer_status: String,
     transfer_port_input: String,
@@ -826,8 +859,10 @@ impl SynoGuardApp {
         let transfer_initial = transfer::ListenerConfig {
             settings: config.transfer_monitor.clone(),
             nas_addresses: config.nodes.iter().map(|node| node.address.clone()).collect(),
+            deco_snapshot: None,
         };
         let (transfer_message_tx, transfer_rx) = mpsc::channel();
+        let (deco_tx, deco_rx) = mpsc::channel();
         let transfer_tx = transfer::start_monitor(transfer_initial, transfer_message_tx);
         Self {
             interval_input: config.interval_seconds.to_string(),
@@ -855,6 +890,14 @@ impl SynoGuardApp {
             transfer_tx,
             transfer_rx,
             transfer_events: VecDeque::new(),
+            deco_tx,
+            deco_rx,
+            deco_stop_tx: None,
+            deco_snapshot: None,
+            deco_password_input: String::new(),
+            deco_status: "Deco не подключён.".into(),
+            deco_node_floor_inputs: HashMap::new(),
+            deco_node_room_inputs: HashMap::new(),
             resolved_identities: HashMap::new(),
             transfer_status: "Приём журнала передач выключен.".into(),
             transfer_port_input,
@@ -874,11 +917,67 @@ impl SynoGuardApp {
                 let _ = self.transfer_tx.send(transfer::ListenerConfig {
                     settings: self.config.transfer_monitor.clone(),
                     nas_addresses: self.config.nodes.iter().map(|node| node.address.clone()).collect(),
+                    deco_snapshot: self.deco_snapshot.clone(),
                 });
                 self.error = None;
             }
             Err(err) => self.error = Some(err),
         }
+    }
+
+    fn start_deco_monitor(&mut self) {
+        let settings = self.config.transfer_monitor.deco.clone();
+        if let Err(error) = deco::validate_private_host(&settings.host) {
+            self.error = Some(error);
+            return;
+        }
+        if settings.account_email.trim().is_empty() || self.deco_password_input.is_empty() {
+            self.error = Some("Введите TP-Link account email и пароль. Пароль не сохраняется в конфигурации.".into());
+            return;
+        }
+        if settings.poll_interval_seconds < 30 {
+            self.error = Some("Интервал опроса Deco должен быть не меньше 30 секунд.".into());
+            return;
+        }
+        if let Err(error) = self.config.validate() {
+            self.error = Some(error);
+            return;
+        }
+
+        self.persist();
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(stop_tx) = self.deco_stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
+        let stop_tx = deco::start_monitor(
+            settings,
+            self.deco_password_input.clone(),
+            self.deco_tx.clone(),
+        );
+        self.deco_stop_tx = Some(stop_tx);
+        self.deco_password_input.clear();
+        self.deco_status = "Подключаемся к Deco по локальной сети…".into();
+        self.notice = Some("Опрос Deco запущен. Пароль оставлен только в памяти рабочего потока.".into());
+        self.error = None;
+    }
+
+    fn apply_deco_snapshot(&mut self, snapshot: deco::Snapshot) {
+        for event in &mut self.transfer_events {
+            transfer::apply_deco_snapshot_to_event(
+                event,
+                &snapshot,
+                &self.config.transfer_monitor.device_locations,
+                &self.config.transfer_monitor.deco.node_locations,
+            );
+        }
+        self.deco_snapshot = Some(snapshot.clone());
+        let _ = self.transfer_tx.send(transfer::ListenerConfig {
+            settings: self.config.transfer_monitor.clone(),
+            nas_addresses: self.config.nodes.iter().map(|node| node.address.clone()).collect(),
+            deco_snapshot: Some(snapshot),
+        });
     }
 
     fn push_event(&mut self, event: LogEntry) {
@@ -911,6 +1010,23 @@ impl SynoGuardApp {
                     self.dsm_busy = false;
                     self.error = Some(format!("Проверка DSM не выполнена: {error}"));
                     self.notice = None;
+                }
+            }
+        }
+        while let Ok(message) = self.deco_rx.try_recv() {
+            match message {
+                deco::Message::Status(status) => {
+                    self.deco_status = status;
+                }
+                deco::Message::Snapshot(snapshot) => {
+                    let online_nodes = snapshot.nodes.iter().filter(|node| node.online).count();
+                    let online_clients = snapshot.clients.iter().filter(|client| client.online).count();
+                    self.deco_status = format!(
+                        "Deco обновлён · узлов в сети: {online_nodes}/{} · клиентов онлайн: {online_clients} · {}",
+                        snapshot.nodes.len(),
+                        snapshot.captured_at,
+                    );
+                    self.apply_deco_snapshot(snapshot);
                 }
             }
         }
@@ -975,6 +1091,14 @@ impl SynoGuardApp {
                 self.editing = None;
             }
             Err(err) => self.error = Some(err),
+        }
+    }
+}
+
+impl Drop for SynoGuardApp {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.deco_stop_tx.take() {
+            let _ = stop_tx.send(());
         }
     }
 }
@@ -1528,6 +1652,151 @@ impl SynoGuardApp {
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
+                ui.label(egui::RichText::new("TP-LINK DECO · АВТОМАТИЧЕСКОЕ РАСПОЛОЖЕНИЕ").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Локальный read-only опрос mesh-сети. Пароль используется только в памяти и не записывается в synoguard.json.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Главный Deco IP");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.transfer_monitor.deco.host)
+                            .hint_text("192.168.68.1")
+                            .desired_width(145.0),
+                    );
+                    ui.label("TP-Link account");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.transfer_monitor.deco.account_email)
+                            .hint_text("email")
+                            .desired_width(190.0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Пароль");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.deco_password_input)
+                            .password(true)
+                            .desired_width(190.0)
+                            .hint_text("не сохраняется"),
+                    );
+                    ui.label("Опрос, сек.");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.transfer_monitor.deco.poll_interval_seconds)
+                            .speed(5)
+                            .range(30..=3600),
+                    );
+                    if ui.button(if self.deco_stop_tx.is_some() { "Переподключить Deco" } else { "Подключить Deco" }).clicked() {
+                        self.start_deco_monitor();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(&self.deco_status)
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 170, 220)),
+                );
+                if let Some(snapshot) = self.deco_snapshot.clone() {
+                    ui.separator();
+                    ui.label(format!(
+                        "Главный Deco: {} · узлов: {} · обнаружено клиентов: {}",
+                        snapshot.main_deco_ip,
+                        snapshot.nodes.len(),
+                        snapshot.clients.len(),
+                    ));
+                    ui.label(
+                        egui::RichText::new(
+                            "Назначьте этаж каждому mesh-узлу. Клиент Wi-Fi будет сопоставлен с узлом через access_host; для проводных клиентов результат будет отмечен как приблизительный.",
+                        )
+                        .small()
+                        .color(egui::Color32::GRAY),
+                    );
+                    let node_locations = self.config.transfer_monitor.deco.node_locations.clone();
+                    for node in snapshot.nodes.iter() {
+                        let existing = node_locations.iter().find(|location| {
+                            location.mac_address.as_deref().is_some_and(|mac| deco::normalize_mac(mac) == node.mac_address)
+                                || location.device_id.as_deref().is_some_and(|id| node.device_id.as_deref() == Some(id))
+                        });
+                        let default_floor = existing.map(|location| location.floor.clone()).unwrap_or_default();
+                        let default_room = existing.and_then(|location| location.room.clone()).unwrap_or_default();
+                        let key = node.mac_address.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&node.name).strong());
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {} · {}",
+                                        node.model,
+                                        node.mac_address,
+                                        if node.online { "online" } else { "offline" },
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                                );
+                            });
+                            let floor_input = self.deco_node_floor_inputs.entry(key.clone())
+                                .or_insert_with(|| default_floor.clone());
+                            ui.label("Этаж");
+                            ui.add(
+                                egui::TextEdit::singleline(floor_input)
+                                    .hint_text("2-й этаж")
+                                    .desired_width(105.0),
+                            );
+                            let room_input = self.deco_node_room_inputs.entry(key.clone())
+                                .or_insert_with(|| default_room.clone());
+                            ui.label("Помещение");
+                            ui.add(
+                                egui::TextEdit::singleline(room_input)
+                                    .hint_text("Коридор")
+                                    .desired_width(120.0),
+                            );
+                            if ui.small_button("Сохранить место").clicked() {
+                                let floor = self.deco_node_floor_inputs.get(&key).cloned().unwrap_or_default();
+                                let room = self.deco_node_room_inputs.get(&key).cloned().unwrap_or_default();
+                                if floor.trim().is_empty() {
+                                    self.error = Some("Укажите этаж для выбранного Deco-узла.".into());
+                                } else {
+                                    let mapping = deco::DecoNodeLocation {
+                                        device_id: node.device_id.clone(),
+                                        mac_address: Some(node.mac_address.clone()),
+                                        node_name: node.name.clone(),
+                                        floor: floor.trim().to_string(),
+                                        room: (!room.trim().is_empty()).then(|| room.trim().to_string()),
+                                    };
+                                    let existing_index = self.config.transfer_monitor.deco.node_locations.iter().position(|location| {
+                                        location.mac_address.as_deref().is_some_and(|mac| deco::normalize_mac(mac) == node.mac_address)
+                                            || location.device_id.as_deref().is_some_and(|id| node.device_id.as_deref() == Some(id))
+                                    });
+                                    if let Some(index) = existing_index {
+                                        self.config.transfer_monitor.deco.node_locations[index] = mapping;
+                                    } else {
+                                        self.config.transfer_monitor.deco.node_locations.push(mapping);
+                                    }
+                                    self.persist();
+                                    if let Some(current) = self.deco_snapshot.clone() {
+                                        for event in &mut self.transfer_events {
+                                            transfer::apply_deco_snapshot_to_event(
+                                                event,
+                                                &current,
+                                                &self.config.transfer_monitor.device_locations,
+                                                &self.config.transfer_monitor.deco.node_locations,
+                                            );
+                                        }
+                                    }
+                                    self.notice = Some(format!("Этаж узла {} сохранён.", node.name));
+                                    self.error = None;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
                 ui.label(egui::RichText::new("КАРТА КОМПЬЮТЕРОВ И ЭТАЖЕЙ").strong());
                 ui.label(
                     egui::RichText::new(
@@ -1704,16 +1973,19 @@ impl SynoGuardApp {
 
                             for event in &self.transfer_events {
                                 let search = format!(
-                                    "{} {} {} {} {} {} {} {} {}",
+                                    "{} {} {} {} {} {} {} {} {} {} {}",
                                     event.source_host.as_deref().unwrap_or(""),
+                                    event.device_alias.as_deref().unwrap_or(""),
                                     event.source_mac.as_deref().unwrap_or(""),
                                     event.floor.as_deref().unwrap_or(""),
                                     event.room.as_deref().unwrap_or(""),
+                                    event.deco_node_name.as_deref().unwrap_or(""),
                                     event.source_ip,
                                     event.user,
                                     event.operation,
                                     event.path,
                                     event.destination_path.as_deref().unwrap_or(""),
+                                    event.location_confidence.as_deref().unwrap_or(""),
                                 )
                                 .to_lowercase();
                                 if !search.contains(&self.transfer_filter_input.to_lowercase()) {
@@ -1751,11 +2023,27 @@ impl SynoGuardApp {
                                                 .color(egui::Color32::GRAY),
                                         );
                                     }
+                                    if let Some(alias) = event.device_alias.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(format!("Имя в Deco: {alias}"))
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
                                     if let Some(source) = event.hostname_source.as_deref() {
                                         ui.label(
                                             egui::RichText::new(source)
                                                 .small()
                                                 .color(egui::Color32::GRAY),
+                                        );
+                                    }
+                                    if let Some(node) = event.deco_node_name.as_deref() {
+                                        let link = event.connection_type.as_deref().unwrap_or("тип связи не указан");
+                                        let confidence = event.location_confidence.as_deref().unwrap_or("точность неизвестна");
+                                        ui.label(
+                                            egui::RichText::new(format!("{} · {} · {}", node, link, confidence))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(90, 170, 220)),
                                         );
                                     }
                                     ui.label(
