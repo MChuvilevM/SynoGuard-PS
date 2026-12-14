@@ -1,6 +1,7 @@
 mod bsl;
 mod dsm;
 mod deco;
+mod discovery;
 mod identity;
 mod transfer;
 
@@ -824,6 +825,11 @@ struct SynoGuardApp {
     transfer_events: VecDeque<transfer::TransferEvent>,
     deco_tx: Sender<deco::Message>,
     deco_rx: Receiver<deco::Message>,
+    discovery_tx: Sender<Result<Vec<discovery::DiscoveredDevice>, String>>,
+    discovery_rx: Receiver<Result<Vec<discovery::DiscoveredDevice>, String>>,
+    discovery_busy: bool,
+    discovered_devices: Vec<discovery::DiscoveredDevice>,
+    discovery_status: String,
     deco_stop_tx: Option<Sender<()>>,
     deco_snapshot: Option<deco::Snapshot>,
     deco_password_input: String,
@@ -863,6 +869,7 @@ impl SynoGuardApp {
         };
         let (transfer_message_tx, transfer_rx) = mpsc::channel();
         let (deco_tx, deco_rx) = mpsc::channel();
+        let (discovery_tx, discovery_rx) = mpsc::channel();
         let transfer_tx = transfer::start_monitor(transfer_initial, transfer_message_tx);
         Self {
             interval_input: config.interval_seconds.to_string(),
@@ -892,6 +899,11 @@ impl SynoGuardApp {
             transfer_events: VecDeque::new(),
             deco_tx,
             deco_rx,
+            discovery_tx,
+            discovery_rx,
+            discovery_busy: false,
+            discovered_devices: Vec::new(),
+            discovery_status: "Поиск ещё не запускался.".into(),
             deco_stop_tx: None,
             deco_snapshot: None,
             deco_password_input: String::new(),
@@ -1596,6 +1608,21 @@ impl SynoGuardApp {
     }
 
     fn transfers(&mut self, ui: &mut egui::Ui) {
+        while let Ok(result) = self.discovery_rx.try_recv() {
+            self.discovery_busy = false;
+            match result {
+                Ok(devices) => {
+                    self.discovery_status = format!("Обнаружено устройств: {}", devices.len());
+                    self.discovered_devices = devices;
+                    self.notice = Some(self.discovery_status.clone());
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.discovery_status = format!("Поиск завершился с ошибкой: {error}");
+                    self.error = Some(self.discovery_status.clone());
+                }
+            }
+        }
         ui.heading(egui::RichText::new("Мониторинг передач данных").size(27.0).strong());
         ui.label(
             egui::RichText::new("Журнал файловых операций Synology SMB · источник, пользователь и действия")
@@ -1799,6 +1826,106 @@ impl SynoGuardApp {
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("АВТОМАТИЧЕСКОЕ ОБНАРУЖЕНИЕ УСТРОЙСТВ").strong());
+                    if ui
+                        .add_enabled(!self.discovery_busy, egui::Button::new("Найти устройства в сети"))
+                        .clicked()
+                    {
+                        self.discovery_busy = true;
+                        self.discovery_status = "Определяем подсеть и опрашиваем локальные устройства…".into();
+                        let sender = self.discovery_tx.clone();
+                        let nas_nodes = self.config.nodes.iter()
+                            .map(|node| (node.name.clone(), node.address.clone()))
+                            .collect::<Vec<_>>();
+                        let snapshot = self.deco_snapshot.clone();
+                        let node_locations = self.config.transfer_monitor.deco.node_locations.clone();
+                        thread::spawn(move || {
+                            let result = discovery::scan(
+                                &nas_nodes,
+                                snapshot.as_ref(),
+                                &node_locations,
+                            );
+                            let _ = sender.send(result);
+                        });
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "SynoGuard сам определяет активную частную подсеть, ищет соседей по ARP, проверяет имена Windows и объединяет результаты с данными Deco. Сканирование ограничено небольшими локальными подсетями.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+                ui.label(
+                    egui::RichText::new(&self.discovery_status)
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 170, 220)),
+                );
+
+                if self.discovered_devices.is_empty() {
+                    ui.label("Список пока пуст. Запустите поиск устройств в локальной сети.");
+                } else {
+                    let devices = self.discovered_devices.clone();
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for device in devices {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new(&device.display_name).strong());
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                device.ip_address,
+                                                device.mac_address.as_deref().unwrap_or("MAC не получен"),
+                                            ))
+                                            .monospace()
+                                            .small(),
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(&device.device_type)
+                                            .color(egui::Color32::from_rgb(100, 190, 160)),
+                                    );
+                                    if let Some(node) = &device.deco_node_name {
+                                        ui.label(format!("Узел: {node}"));
+                                    }
+                                    if let Some(floor) = &device.floor {
+                                        let place = device.room.as_deref()
+                                            .map(|room| format!("{floor} · {room}"))
+                                            .unwrap_or_else(|| floor.clone());
+                                        ui.label(format!("Место: {place}"));
+                                    }
+                                    if ui.small_button("Уточнить место").clicked() {
+                                        self.location_mac_input =
+                                            device.mac_address.clone().unwrap_or_default();
+                                        self.location_hostname_input =
+                                            device.hostname.clone().unwrap_or_default();
+                                        self.location_ip_input = device.ip_address.clone();
+                                        self.location_floor_input =
+                                            device.floor.clone().unwrap_or_default();
+                                        self.location_room_input =
+                                            device.room.clone().unwrap_or_default();
+                                        self.notice = Some(format!(
+                                            "Данные {} подставлены в форму исключения. Укажите место, если автоматическое расположение не определено.",
+                                            device.display_name
+                                        ));
+                                    }
+                                });
+                                ui.separator();
+                            }
+                        });
+                }
+            });
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.collapsing("Ручные исключения и привязки", |ui| {
                 ui.label(egui::RichText::new("КАРТА КОМПЬЮТЕРОВ И ЭТАЖЕЙ").strong());
                 ui.label(
                     egui::RichText::new(
@@ -1930,6 +2057,7 @@ impl SynoGuardApp {
                         self.notice = Some("Привязка удалена.".into());
                     }
                 }
+                });
             });
 
         ui.add_space(12.0);
