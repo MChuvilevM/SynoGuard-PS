@@ -104,6 +104,22 @@ impl Config {
                 return Err(format!("Адрес {} уже добавлен.", node.address));
             }
         }
+        for location in &self.transfer_monitor.device_locations {
+            if location.floor.trim().is_empty() {
+                return Err("Для сетевой привязки необходимо указать этаж.".into());
+            }
+            let has_mac = location.mac_address.as_deref().is_some_and(|value| {
+                let normalized = normalize_mac(value);
+                normalized.len() == 12 && normalized.chars().all(|character| character.is_ascii_hexdigit())
+            });
+            let has_ip = location.ip_address.as_deref().is_some_and(|value| {
+                value.trim().parse::<IpAddr>().is_ok()
+            });
+            let has_hostname = location.hostname.as_deref().is_some_and(|value| !value.trim().is_empty());
+            if !has_mac && !has_ip && !has_hostname {
+                return Err("У сетевой привязки должен быть корректный MAC, IP или hostname.".into());
+            }
+        }
         Ok(())
     }
 }
@@ -127,6 +143,15 @@ fn valid_address(value: &str) -> bool {
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
+
+fn normalize_mac(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_hexdigit())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
 
 #[derive(Debug, Clone)]
 struct NodeView {
@@ -776,6 +801,11 @@ struct SynoGuardApp {
     transfer_status: String,
     transfer_port_input: String,
     transfer_filter_input: String,
+    location_mac_input: String,
+    location_ip_input: String,
+    location_hostname_input: String,
+    location_floor_input: String,
+    location_room_input: String,
 }
 
 impl SynoGuardApp {
@@ -829,6 +859,11 @@ impl SynoGuardApp {
             transfer_status: "Приём журнала передач выключен.".into(),
             transfer_port_input,
             transfer_filter_input: String::new(),
+            location_mac_input: String::new(),
+            location_ip_input: String::new(),
+            location_hostname_input: String::new(),
+            location_floor_input: String::new(),
+            location_room_input: String::new(),
         }
     }
 
@@ -1487,6 +1522,143 @@ impl SynoGuardApp {
                     .small()
                     .color(egui::Color32::GRAY),
                 );
+            });
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("КАРТА КОМПЬЮТЕРОВ И ЭТАЖЕЙ").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Имя ПК определяем автоматически. Здесь закрепите известный MAC/hostname/IP за этажом и помещением.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("MAC");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.location_mac_input)
+                            .hint_text("00:11:22:33:44:55")
+                            .desired_width(150.0),
+                    );
+                    ui.label("Hostname");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.location_hostname_input)
+                            .hint_text("OFFICE-PC")
+                            .desired_width(150.0),
+                    );
+                    ui.label("IP");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.location_ip_input)
+                            .hint_text("192.168.1.44")
+                            .desired_width(125.0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Этаж");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.location_floor_input)
+                            .hint_text("2-й этаж")
+                            .desired_width(130.0),
+                    );
+                    ui.label("Помещение");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.location_room_input)
+                            .hint_text("Кабинет")
+                            .desired_width(150.0),
+                    );
+                    if ui.button("Сохранить привязку").clicked() {
+                        let mac = self.location_mac_input.trim();
+                        let hostname = self.location_hostname_input.trim();
+                        let ip = self.location_ip_input.trim();
+                        let floor = self.location_floor_input.trim();
+                        let room = self.location_room_input.trim();
+                        let has_identifier = !mac.is_empty() || !hostname.is_empty() || !ip.is_empty();
+
+                        if floor.is_empty() || !has_identifier {
+                            self.error = Some(
+                                "Укажите этаж и хотя бы один идентификатор: MAC, hostname или IP.".into(),
+                            );
+                        } else {
+                            let mapping = identity::DeviceLocation {
+                                mac_address: (!mac.is_empty()).then(|| mac.to_string()),
+                                ip_address: (!ip.is_empty()).then(|| ip.to_string()),
+                                hostname: (!hostname.is_empty()).then(|| hostname.to_string()),
+                                floor: floor.to_string(),
+                                room: (!room.is_empty()).then(|| room.to_string()),
+                            };
+                            let mac_key = mapping.mac_address.as_deref().map(normalize_mac);
+                            let hostname_key = mapping.hostname.as_deref().map(str::to_ascii_lowercase);
+                            let ip_key = mapping.ip_address.clone();
+                            let existing = self.config.transfer_monitor.device_locations.iter().position(|stored| {
+                                let same_mac = mac_key.as_deref().is_some_and(|key| {
+                                    stored.mac_address.as_deref().is_some_and(|value| normalize_mac(value) == key)
+                                });
+                                let same_hostname = hostname_key.as_deref().is_some_and(|key| {
+                                    stored.hostname.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(key))
+                                });
+                                let same_ip = ip_key.as_deref().is_some_and(|key| {
+                                    stored.ip_address.as_deref().is_some_and(|value| value.trim() == key)
+                                });
+                                same_mac || same_hostname || same_ip
+                            });
+
+                            if let Some(index) = existing {
+                                self.config.transfer_monitor.device_locations[index] = mapping;
+                            } else {
+                                self.config.transfer_monitor.device_locations.push(mapping);
+                            }
+                            self.persist();
+                            self.location_mac_input.clear();
+                            self.location_hostname_input.clear();
+                            self.location_ip_input.clear();
+                            self.location_floor_input.clear();
+                            self.location_room_input.clear();
+                            self.notice = Some("Привязка устройства к месту сохранена.".into());
+                        }
+                    }
+                });
+
+                ui.separator();
+                let mappings = self.config.transfer_monitor.device_locations.clone();
+                if mappings.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Привязок пока нет. Для точного этажа добавьте устройство по MAC-адресу.")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                } else {
+                    let mut remove_index = None;
+                    for (index, mapping) in mappings.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            let identifiers = [
+                                mapping.mac_address.as_deref(),
+                                mapping.hostname.as_deref(),
+                                mapping.ip_address.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                            let place = mapping.room.as_deref()
+                                .map(|room| format!("{} · {}", mapping.floor, room))
+                                .unwrap_or_else(|| mapping.floor.clone());
+                            ui.label(egui::RichText::new(identifiers).monospace());
+                            ui.label("→");
+                            ui.label(egui::RichText::new(place).strong());
+                            if ui.small_button("Удалить").clicked() {
+                                remove_index = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = remove_index {
+                        self.config.transfer_monitor.device_locations.remove(index);
+                        self.persist();
+                        self.notice = Some("Привязка удалена.".into());
+                    }
+                }
             });
 
         ui.add_space(12.0);
