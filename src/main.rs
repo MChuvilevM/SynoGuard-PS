@@ -1694,6 +1694,19 @@ impl SynoGuardApp {
                             .hint_text("192.168.68.1")
                             .desired_width(145.0),
                     );
+                    if ui.small_button("Найти шлюз").clicked() {
+                        match deco::discover_default_gateway() {
+                            Ok(gateway) => {
+                                let address = gateway.to_string();
+                                self.config.transfer_monitor.deco.host = address.clone();
+                                self.notice = Some(format!(
+                                    "Найден шлюз {address}. Это кандидат на адрес главного Deco — проверьте, что Deco работает как основной роутер."
+                                ));
+                                self.error = None;
+                            }
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
                     ui.label("TP-Link account");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.config.transfer_monitor.deco.account_email)
@@ -1701,6 +1714,13 @@ impl SynoGuardApp {
                             .desired_width(190.0),
                     );
                 });
+                ui.label(
+                    egui::RichText::new(
+                        "Кнопка подставляет системный шлюз по умолчанию. В режиме точки доступа Deco главным шлюзом может быть другой роутер — в этом случае укажите IP Deco вручную.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Пароль");
                     ui.add(
@@ -1724,17 +1744,42 @@ impl SynoGuardApp {
                         .small()
                         .color(egui::Color32::from_rgb(90, 170, 220)),
                 );
+                if self.deco_snapshot.is_none() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Расположение по mesh сейчас недоступно: подключите главный Deco ниже. Обычный поиск сети находит IP/MAC, но без снимка Deco не знает, к какой точке подключён клиент.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(220, 170, 90)),
+                    );
+                }
                 if let Some(snapshot) = self.deco_snapshot.clone() {
                     ui.separator();
                     ui.label(format!(
-                        "Главный Deco: {} · узлов: {} · обнаружено клиентов: {}",
+                        "Главный Deco: {} · узлов: {} · клиентов в снимке: {}",
                         snapshot.main_deco_ip,
                         snapshot.nodes.len(),
                         snapshot.clients.len(),
                     ));
+                    let online_clients = snapshot.clients.iter().filter(|client| client.online).count();
+                    let linked_clients = snapshot.clients.iter()
+                        .filter(|client| client.online && client.access_host.is_some())
+                        .count();
+                    let resolved_links = snapshot.clients.iter()
+                        .filter(|client| client.online && snapshot.nodes.iter().any(|node| {
+                            deco::client_attached_to_node(client, node)
+                        }))
+                        .count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Топология: онлайн-клиентов {online_clients} · access_host есть у {linked_clients} · сопоставлено с mesh-узлом {resolved_links}.",
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 170, 220)),
+                    );
                     ui.label(
                         egui::RichText::new(
-                            "Назначьте этаж каждому mesh-узлу. Клиент Wi-Fi будет сопоставлен с узлом через access_host; для проводных клиентов результат будет отмечен как приблизительный.",
+                            "Имя mesh-узла берётся из приложения Deco и сразу показывается как зона подключения. Чтобы вместо технического имени видеть комнату, переименуйте узел в Deco; этаж и помещение ниже можно назначить дополнительно.",
                         )
                         .small()
                         .color(egui::Color32::GRAY),
@@ -1749,6 +1794,20 @@ impl SynoGuardApp {
                         let default_room = existing.and_then(|location| location.room.clone()).unwrap_or_default();
                         let key = node.mac_address.clone();
                         ui.horizontal_wrapped(|ui| {
+                            let attached_clients = snapshot.clients.iter()
+                                .filter(|client| client.online && deco::client_attached_to_node(client, node))
+                                .collect::<Vec<_>>();
+                            let client_names = attached_clients.iter()
+                                .take(4)
+                                .map(|client| {
+                                    if client.name.trim().is_empty() {
+                                        client.ip_address.clone()
+                                    } else {
+                                        client.name.clone()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&node.name).strong());
                                 ui.label(
@@ -1763,6 +1822,20 @@ impl SynoGuardApp {
                                     .small()
                                     .color(egui::Color32::GRAY),
                                 );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Подключённых клиентов через этот узел: {}",
+                                        attached_clients.len()
+                                    ))
+                                    .small(),
+                                );
+                                if !client_names.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!("Устройства: {client_names}"))
+                                            .small()
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                }
                             });
                             let floor_input = self.deco_node_floor_inputs.entry(key.clone())
                                 .or_insert_with(|| default_floor.clone());
@@ -1839,11 +1912,13 @@ impl SynoGuardApp {
                             .map(|node| (node.name.clone(), node.address.clone()))
                             .collect::<Vec<_>>();
                         let snapshot = self.deco_snapshot.clone();
+                        let device_locations = self.config.transfer_monitor.device_locations.clone();
                         let node_locations = self.config.transfer_monitor.deco.node_locations.clone();
                         thread::spawn(move || {
                             let result = discovery::scan(
                                 &nas_nodes,
                                 snapshot.as_ref(),
+                                &device_locations,
                                 &node_locations,
                             );
                             let _ = sender.send(result);
@@ -1862,6 +1937,33 @@ impl SynoGuardApp {
                         .small()
                         .color(egui::Color32::from_rgb(90, 170, 220)),
                 );
+                if let Some(snapshot) = self.deco_snapshot.as_ref() {
+                    let mesh_clients = self.discovered_devices.iter()
+                        .filter(|device| device.source.contains("TP-Link Deco"))
+                        .count();
+                    let node_known = self.discovered_devices.iter()
+                        .filter(|device| device.deco_node_name.is_some())
+                        .count();
+                    let place_known = self.discovered_devices.iter()
+                        .filter(|device| device.floor.is_some())
+                        .count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Результат привязки: найдено через Deco {mesh_clients} · mesh-узел определён у {node_known} · этаж/помещение подписаны у {place_known}. Снимок: {}.",
+                            snapshot.captured_at
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 170, 220)),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Место пока не определяется: Deco не подключён. Подключите его в блоке ниже, затем повторите поиск.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(220, 170, 90)),
+                    );
+                }
 
                 if self.discovered_devices.is_empty() {
                     ui.label("Список пока пуст. Запустите поиск устройств в локальной сети.");
@@ -1890,14 +1992,25 @@ impl SynoGuardApp {
                                         egui::RichText::new(&device.device_type)
                                             .color(egui::Color32::from_rgb(100, 190, 160)),
                                     );
-                                    if let Some(node) = &device.deco_node_name {
-                                        ui.label(format!("Узел: {node}"));
+                                    if let Some(location) = &device.location_hint {
+                                        ui.label(
+                                            egui::RichText::new(format!("Расположение: {location}"))
+                                                .strong(),
+                                        );
                                     }
-                                    if let Some(floor) = &device.floor {
-                                        let place = device.room.as_deref()
-                                            .map(|room| format!("{floor} · {room}"))
-                                            .unwrap_or_else(|| floor.clone());
-                                        ui.label(format!("Место: {place}"));
+                                    if !device.location_status.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&device.location_status)
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
+                                    if let Some(observed_at) = &device.location_observed_at {
+                                        ui.label(
+                                            egui::RichText::new(format!("Снимок Deco: {observed_at}"))
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
                                     }
                                     if ui.small_button("Уточнить место").clicked() {
                                         self.location_mac_input =

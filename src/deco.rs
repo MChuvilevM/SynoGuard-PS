@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, Ipv4Addr},
+    process::Command,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
     time::Duration,
@@ -96,6 +97,15 @@ pub struct Snapshot {
     pub main_deco_ip: String,
     pub nodes: Vec<DecoNode>,
     pub clients: Vec<DecoClient>,
+}
+
+/// Returns whether Deco reports a client as attached to this mesh node.
+/// Firmware may expose the node identifier either as device_id or its MAC.
+pub fn client_attached_to_node(client: &DecoClient, node: &DecoNode) -> bool {
+    client.access_host.as_deref().is_some_and(|access_host| {
+        node.device_id.as_deref().is_some_and(|id| id == access_host)
+            || normalize_mac(&node.mac_address) == normalize_mac(access_host)
+    })
 }
 
 #[derive(Debug)]
@@ -223,6 +233,71 @@ struct Session {
     session_hash: String,
     sequence: u64,
     token: String,
+}
+
+/// Finds the operating system's current default IPv4 gateway.
+/// This is only a candidate for the main Deco; AP-mode installations may
+/// have a different upstream gateway and should be verified by the user.
+pub fn discover_default_gateway() -> Result<Ipv4Addr, String> {
+    #[cfg(windows)]
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 -ExpandProperty NextHop",
+        ])
+        .output()
+        .map_err(|error| format!("не удалось запросить шлюз Windows: {error}"))?;
+
+    #[cfg(target_os = "linux")]
+    let output = Command::new("ip")
+        .args(["-4", "route", "show", "default"])
+        .output()
+        .map_err(|error| format!("не удалось запросить маршрут по умолчанию: {error}"))?;
+
+    #[cfg(target_os = "macos")]
+    let output = Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
+        .map_err(|error| format!("не удалось запросить маршрут по умолчанию: {error}"))?;
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let output: std::process::Output =
+        return Err("Автоматический поиск шлюза для этой ОС не поддерживается.".into());
+
+    if !output.status.success() {
+        return Err("Операционная система не смогла получить маршрут по умолчанию.".into());
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let gateway = parse_default_gateway(&raw)
+        .ok_or_else(|| "В таблице маршрутов не найден IPv4-шлюз по умолчанию.".to_string())?;
+    validate_private_host(&gateway.to_string())?;
+    Ok(gateway)
+}
+
+fn parse_default_gateway(raw: &str) -> Option<Ipv4Addr> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((_, value)) = trimmed.split_once("gateway:") {
+            if let Ok(gateway) = value.trim().parse::<Ipv4Addr>() {
+                return Some(gateway);
+            }
+        }
+
+        let tokens = trimmed.split_whitespace().collect::<Vec<_>>();
+        if let Some(index) = tokens.iter().position(|token| *token == "via") {
+            if let Some(gateway) = tokens.get(index + 1).and_then(|value| value.parse().ok()) {
+                return Some(gateway);
+            }
+        }
+
+        if let Ok(gateway) = trimmed.parse::<Ipv4Addr>() {
+            return Some(gateway);
+        }
+    }
+    None
 }
 
 pub fn validate_private_host(host: &str) -> Result<Ipv4Addr, String> {
@@ -475,6 +550,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_default_gateway_from_windows_powershell_output() {
+        assert_eq!(
+            parse_default_gateway("192.168.68.1"),
+            Some("192.168.68.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn parses_default_gateway_from_linux_route_output() {
+        assert_eq!(
+            parse_default_gateway("default via 192.168.1.1 dev eth0 proto dhcp metric 100"),
+            Some("192.168.1.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn parses_default_gateway_from_macos_route_output() {
+        assert_eq!(
+            parse_default_gateway("gateway: 10.0.0.1"),
+            Some("10.0.0.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn rejects_routes_without_a_gateway() {
+        assert_eq!(parse_default_gateway("default dev eth0 scope link"), None);
+    }
+
+    #[test]
     fn only_private_ipv4_addresses_are_accepted() {
         assert_eq!(validate_private_host("192.168.68.1").unwrap(), Ipv4Addr::new(192, 168, 68, 1));
         assert!(validate_private_host("8.8.8.8").is_err());
@@ -510,6 +614,45 @@ mod tests {
         assert_eq!(parsed_clients[0].name, "OFFICE-PC");
         assert_eq!(parsed_clients[0].access_host.as_deref(), Some("node-2"));
         assert!(!parsed_clients[0].user_set_name);
+    }
+
+    #[test]
+    fn matches_deco_mesh_client_to_node_by_device_id_or_mac() {
+        let node = DecoNode {
+            device_id: Some("node-2".into()),
+            mac_address: "AA:BB:CC:DD:EE:02".into(),
+            name: "Upper floor".into(),
+            ip_address: "192.168.68.2".into(),
+            model: "Deco X10".into(),
+            hardware_version: "1.0".into(),
+            firmware_version: "1.4.0".into(),
+            role: "slave".into(),
+            online: true,
+            parent_device_id: None,
+        };
+        let by_id = DecoClient {
+            mac_address: "00:11:22:33:44:55".into(),
+            ip_address: "192.168.68.44".into(),
+            name: "OFFICE-PC".into(),
+            online: true,
+            access_host: Some("node-2".into()),
+            wire_type: "wireless".into(),
+            connection_type: "band5".into(),
+            client_type: "pc".into(),
+            user_set_name: false,
+        };
+        let by_mac = DecoClient {
+            access_host: Some("aa-bb-cc-dd-ee-02".into()),
+            ..by_id.clone()
+        };
+        let missing = DecoClient {
+            access_host: None,
+            ..by_id
+        };
+
+        assert!(client_attached_to_node(&by_id, &node));
+        assert!(client_attached_to_node(&by_mac, &node));
+        assert!(!client_attached_to_node(&missing, &node));
     }
 
     #[test]
