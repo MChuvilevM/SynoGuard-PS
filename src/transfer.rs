@@ -675,6 +675,11 @@ mod tests {
             floor: Some("2-й этаж".into()),
             room: Some("Кабинет".into()),
             location_source: Some("Ручная привязка по MAC".into()),
+            device_alias: None,
+            deco_node_name: None,
+            wire_type: None,
+            connection_type: None,
+            location_confidence: None,
         };
 
         apply_identity(&mut event, &device_identity);
