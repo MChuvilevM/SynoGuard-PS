@@ -46,6 +46,9 @@ pub struct IdentityInfo {
     pub connection_type: Option<String>,
     #[serde(default)]
     pub location_confidence: Option<String>,
+    /// Time of the Deco mesh snapshot used for this location, if automatic.
+    #[serde(default)]
+    pub location_observed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -195,6 +198,7 @@ pub fn apply_locations(ip: IpAddr, identity: &mut IdentityInfo, locations: &[Dev
                 "Ручная привязка по IP".into()
             });
             identity.location_confidence = Some("Подтверждено вручную".into());
+            identity.location_observed_at = None;
         }
     }
 }
@@ -213,6 +217,7 @@ pub fn apply_deco_snapshot(
     }) else {
         return;
     };
+    identity.location_observed_at = Some(snapshot.captured_at.clone());
 
     if let Some(existing_mac) = identity.mac_address.as_deref() {
         if normalize_mac(existing_mac) != normalize_mac(&client.mac_address) {
