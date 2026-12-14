@@ -4,7 +4,7 @@
 //! Log Center по TCP syslog. Принимаются только сообщения от NAS,
 //! перечисленных в настройках SynoGuard.
 
-use crate::identity;
+use crate::{deco, identity};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +30,8 @@ pub struct Settings {
     /// Explicit MAC/IP/hostname to floor and room mappings.
     #[serde(default)]
     pub device_locations: Vec<identity::DeviceLocation>,
+    #[serde(default)]
+    pub deco: deco::Settings,
 }
 
 impl Default for Settings {
@@ -38,6 +40,7 @@ impl Default for Settings {
             enabled: false,
             port: default_port(),
             device_locations: Vec::new(),
+            deco: deco::Settings::default(),
         }
     }
 }
@@ -50,6 +53,7 @@ fn default_port() -> u16 {
 pub struct ListenerConfig {
     pub settings: Settings,
     pub nas_addresses: Vec<String>,
+    pub deco_snapshot: Option<deco::Snapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +80,16 @@ pub struct TransferEvent {
     pub room: Option<String>,
     #[serde(default)]
     pub location_source: Option<String>,
+    #[serde(default)]
+    pub device_alias: Option<String>,
+    #[serde(default)]
+    pub deco_node_name: Option<String>,
+    #[serde(default)]
+    pub wire_type: Option<String>,
+    #[serde(default)]
+    pub connection_type: Option<String>,
+    #[serde(default)]
+    pub location_confidence: Option<String>,
     /// Имя ещё устанавливается в фоновой задаче.
     #[serde(default)]
     pub identity_pending: bool,
@@ -115,7 +129,13 @@ fn monitor_loop(
     let (identity_resolver, identity_rx) = identity::Resolver::start();
 
     loop {
-        drain_identity_resolutions(&identity_rx, &config.settings.device_locations, &tx);
+        drain_identity_resolutions(
+            &identity_rx,
+            &config.settings.device_locations,
+            &config.settings.deco.node_locations,
+            config.deco_snapshot.as_ref(),
+            &tx,
+        );
 
         while let Ok(updated) = config_rx.try_recv() {
             config = updated;
@@ -181,7 +201,7 @@ fn monitor_loop(
             config.settings.port,
             allowed_nas.len()
         )));
-        let active_config = config.clone();
+        let mut active_config = config.clone();
 
         loop {
             drain_identity_resolutions(&identity_rx, &config.settings.device_locations, &tx);
@@ -189,9 +209,12 @@ fn monitor_loop(
             while let Ok(updated) = config_rx.try_recv() {
                 config = updated;
             }
-            if config != active_config {
+            if config.settings != active_config.settings
+                || config.nas_addresses != active_config.nas_addresses
+            {
                 break;
             }
+            active_config.deco_snapshot = config.deco_snapshot.clone();
 
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -200,8 +223,18 @@ fn monitor_loop(
                         let nas_ip = peer.ip();
                         let resolver = identity_resolver.clone();
                         let locations = active_config.settings.device_locations.clone();
+                        let node_locations = active_config.settings.deco.node_locations.clone();
+                        let deco_snapshot = active_config.deco_snapshot.clone();
                         thread::spawn(move || {
-                            handle_connection(stream, nas_ip, sender, resolver, locations)
+                            handle_connection(
+                                stream,
+                                nas_ip,
+                                sender,
+                                resolver,
+                                locations,
+                                node_locations,
+                                deco_snapshot,
+                            )
                         });
                     }
                     // Неизвестные отправители игнорируются без сохранения их данных.
@@ -225,10 +258,20 @@ fn monitor_loop(
 fn drain_identity_resolutions(
     identity_rx: &Receiver<identity::Resolution>,
     locations: &[identity::DeviceLocation],
+    node_locations: &[deco::DecoNodeLocation],
+    deco_snapshot: Option<&deco::Snapshot>,
     tx: &Sender<Message>,
 ) {
     while let Ok(resolution) = identity_rx.try_recv() {
         let mut resolved_identity = resolution.identity;
+        if let Some(snapshot) = deco_snapshot {
+            identity::apply_deco_snapshot(
+                resolution.ip,
+                &mut resolved_identity,
+                snapshot,
+                node_locations,
+            );
+        }
         identity::apply_locations(resolution.ip, &mut resolved_identity, locations);
 
         if let Err(error) = append_identity_snapshot(resolution.ip, &resolved_identity) {
@@ -292,6 +335,8 @@ fn handle_connection(
     tx: Sender<Message>,
     resolver: identity::Resolver,
     locations: Vec<identity::DeviceLocation>,
+    node_locations: Vec<deco::DecoNodeLocation>,
+    deco_snapshot: Option<deco::Snapshot>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut pending = Vec::new();
@@ -301,7 +346,10 @@ fn handle_connection(
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if !pending.is_empty() {
-                    process_line(&pending, nas_ip, &tx, &resolver, &locations);
+                    process_line(
+                        &pending, nas_ip, &tx, &resolver, &locations,
+                        &node_locations, deco_snapshot.as_ref(),
+                    );
                 }
                 break;
             }
@@ -318,7 +366,10 @@ fn handle_connection(
 
                 while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = pending.drain(..=newline).collect();
-                    process_line(&line, nas_ip, &tx, &resolver, &locations);
+                    process_line(
+                        &line, nas_ip, &tx, &resolver, &locations,
+                        &node_locations, deco_snapshot.as_ref(),
+                    );
                 }
             }
             Err(error)
@@ -345,6 +396,8 @@ fn process_line(
     tx: &Sender<Message>,
     resolver: &identity::Resolver,
     locations: &[identity::DeviceLocation],
+    node_locations: &[deco::DecoNodeLocation],
+    deco_snapshot: Option<&deco::Snapshot>,
 ) {
     let raw = String::from_utf8_lossy(line);
     let raw = raw.trim();
@@ -371,6 +424,9 @@ fn process_line(
     };
 
     if let Some(mut device_identity) = resolver.lookup_or_request(client_ip) {
+        if let Some(snapshot) = deco_snapshot {
+            identity::apply_deco_snapshot(client_ip, &mut device_identity, snapshot, node_locations);
+        }
         identity::apply_locations(client_ip, &mut device_identity, locations);
         apply_identity(&mut event, &device_identity);
     } else {
@@ -385,6 +441,32 @@ fn process_line(
     let _ = tx.send(Message::Event(event));
 }
 
+pub fn apply_deco_snapshot_to_event(
+    event: &mut TransferEvent,
+    snapshot: &deco::Snapshot,
+    device_locations: &[identity::DeviceLocation],
+    node_locations: &[deco::DecoNodeLocation],
+) {
+    let mut resolved = identity::IdentityInfo {
+        hostname: event.source_host.clone(),
+        hostname_source: event.hostname_source.clone(),
+        mac_address: event.source_mac.clone(),
+        floor: event.floor.clone(),
+        room: event.room.clone(),
+        location_source: event.location_source.clone(),
+        device_alias: event.device_alias.clone(),
+        deco_node_name: event.deco_node_name.clone(),
+        wire_type: event.wire_type.clone(),
+        connection_type: event.connection_type.clone(),
+        location_confidence: event.location_confidence.clone(),
+    };
+    if let Ok(ip) = event.source_ip.parse::<IpAddr>() {
+        identity::apply_deco_snapshot(ip, &mut resolved, snapshot, node_locations);
+        identity::apply_locations(ip, &mut resolved, device_locations);
+        apply_identity(event, &resolved);
+    }
+}
+
 pub fn apply_identity(event: &mut TransferEvent, device_identity: &identity::IdentityInfo) {
     event.source_host = device_identity.hostname.clone();
     event.hostname_source = device_identity.hostname_source.clone();
@@ -392,6 +474,11 @@ pub fn apply_identity(event: &mut TransferEvent, device_identity: &identity::Ide
     event.floor = device_identity.floor.clone();
     event.room = device_identity.room.clone();
     event.location_source = device_identity.location_source.clone();
+    event.device_alias = device_identity.device_alias.clone();
+    event.deco_node_name = device_identity.deco_node_name.clone();
+    event.wire_type = device_identity.wire_type.clone();
+    event.connection_type = device_identity.connection_type.clone();
+    event.location_confidence = device_identity.location_confidence.clone();
     event.identity_pending = false;
 }
 
@@ -442,6 +529,11 @@ pub fn parse_synology_smb_event(raw: &str, nas_ip: IpAddr) -> Option<TransferEve
         floor: None,
         room: None,
         location_source: None,
+        device_alias: None,
+        deco_node_name: None,
+        wire_type: None,
+        connection_type: None,
+        location_confidence: None,
         identity_pending: false,
         user: user.trim().to_string(),
         protocol: "SMB".into(),

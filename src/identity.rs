@@ -36,6 +36,16 @@ pub struct IdentityInfo {
     pub room: Option<String>,
     #[serde(default)]
     pub location_source: Option<String>,
+    #[serde(default)]
+    pub device_alias: Option<String>,
+    #[serde(default)]
+    pub deco_node_name: Option<String>,
+    #[serde(default)]
+    pub wire_type: Option<String>,
+    #[serde(default)]
+    pub connection_type: Option<String>,
+    #[serde(default)]
+    pub location_confidence: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -186,6 +196,92 @@ pub fn apply_locations(ip: IpAddr, identity: &mut IdentityInfo, locations: &[Dev
             });
         }
     }
+}
+
+/// Enriches an IP-based identity from the latest read-only Deco mesh snapshot.
+/// A manually renamed Deco label is kept as an alias and is never passed off as
+/// the Windows hostname. A known NBSTAT MAC mismatch rejects stale IP matches.
+pub fn apply_deco_snapshot(
+    ip: IpAddr,
+    identity: &mut IdentityInfo,
+    snapshot: &crate::deco::Snapshot,
+    node_locations: &[crate::deco::DecoNodeLocation],
+) {
+    let Some(client) = snapshot.clients.iter().find(|client| {
+        client.online && client.ip_address == ip.to_string()
+    }) else {
+        return;
+    };
+
+    if let Some(existing_mac) = identity.mac_address.as_deref() {
+        if normalize_mac(existing_mac) != normalize_mac(&client.mac_address) {
+            return;
+        }
+    } else {
+        identity.mac_address = Some(client.mac_address.clone());
+    }
+
+    if client.user_set_name {
+        if !client.name.trim().is_empty() {
+            identity.device_alias = Some(client.name.clone());
+        }
+    } else if identity.hostname.is_none()
+        && !client.name.trim().is_empty()
+        && client.name.parse::<IpAddr>().is_err()
+    {
+        identity.hostname = Some(client.name.clone());
+        identity.hostname_source = Some("TP-Link Deco · имя клиента".into());
+    }
+
+    identity.wire_type = (!client.wire_type.is_empty()).then(|| client.wire_type.clone());
+    identity.connection_type =
+        (!client.connection_type.is_empty()).then(|| client.connection_type.clone());
+
+    let Some(access_host) = client.access_host.as_deref() else {
+        return;
+    };
+    let Some(node) = snapshot.nodes.iter().find(|node| {
+        node.device_id.as_deref().is_some_and(|id| id == access_host)
+            || node.mac_address.eq_ignore_ascii_case(access_host)
+    }) else {
+        return;
+    };
+
+    identity.deco_node_name = Some(node.name.clone());
+
+    let location = node_locations.iter().find(|location| {
+        location
+            .device_id
+            .as_deref()
+            .is_some_and(|id| id == access_host || node.device_id.as_deref() == Some(id))
+            || location
+                .mac_address
+                .as_deref()
+                .is_some_and(|mac| normalize_mac(mac) == normalize_mac(&node.mac_address))
+    });
+
+    let Some(location) = location else {
+        return;
+    };
+    if location.floor.trim().is_empty() {
+        return;
+    }
+
+    identity.floor = Some(location.floor.trim().to_string());
+    identity.room = location
+        .room
+        .as_deref()
+        .map(str::trim)
+        .filter(|room| !room.is_empty())
+        .map(str::to_string);
+    identity.location_source = Some(format!("TP-Link Deco · {}", node.name));
+    identity.location_confidence = Some(if client.wire_type.eq_ignore_ascii_case("wireless") {
+        "Высокая".into()
+    } else if client.wire_type.eq_ignore_ascii_case("wired") {
+        "Средняя".into()
+    } else {
+        "Неизвестная".into()
+    });
 }
 
 fn normalize_mac(value: &str) -> String {
