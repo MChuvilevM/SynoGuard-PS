@@ -620,6 +620,59 @@ mod tests {
     }
 
     #[test]
+    fn maps_deco_client_when_access_host_contains_node_mac() {
+        let snapshot = crate::deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![crate::deco::DecoNode {
+                device_id: None,
+                mac_address: "AA:BB:CC:DD:EE:02".into(),
+                name: "Upper floor".into(),
+                ip_address: "192.168.68.2".into(),
+                model: "Deco X10".into(),
+                hardware_version: "1.0".into(),
+                firmware_version: "1.4.0".into(),
+                role: "slave".into(),
+                online: true,
+                parent_device_id: None,
+            }],
+            clients: vec![crate::deco::DecoClient {
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: "192.168.68.44".into(),
+                name: "OFFICE-PC".into(),
+                online: true,
+                access_host: Some("aa-bb-cc-dd-ee-02".into()),
+                wire_type: "wireless".into(),
+                connection_type: "band5".into(),
+                client_type: "pc".into(),
+                user_set_name: false,
+            }],
+        };
+        let locations = vec![crate::deco::DecoNodeLocation {
+            device_id: None,
+            mac_address: Some("AA-BB-CC-DD-EE-02".into()),
+            node_name: "Upper floor".into(),
+            floor: "3-й этаж".into(),
+            room: Some("Рабочая зона".into()),
+        }];
+        let mut identity = IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            mac_address: Some("00:11:22:33:44:55".into()),
+            ..IdentityInfo::default()
+        };
+
+        apply_deco_snapshot(
+            "192.168.68.44".parse().unwrap(),
+            &mut identity,
+            &snapshot,
+            &locations,
+        );
+
+        assert_eq!(identity.floor.as_deref(), Some("3-й этаж"));
+        assert_eq!(identity.deco_node_name.as_deref(), Some("Upper floor"));
+    }
+
+    #[test]
     fn deco_user_alias_does_not_replace_windows_hostname() {
         let snapshot = crate::deco::Snapshot {
             captured_at: "2026-12-14T10:00:00Z".into(),
