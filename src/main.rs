@@ -1726,8 +1726,10 @@ impl SynoGuardApp {
                                 ui.label(egui::RichText::new(&node.name).strong());
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} · {} · {}",
+                                        "{} · HW {} · FW {} · {} · {}",
                                         node.model,
+                                        node.hardware_version,
+                                        node.firmware_version,
                                         node.mac_address,
                                         if node.online { "online" } else { "offline" },
                                     ))
