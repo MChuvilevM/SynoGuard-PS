@@ -14,6 +14,12 @@
   "transfer_monitor": {
     "enabled": false,
     "port": 5514,
-    "device_locations": []
+    "device_locations": [],
+    "deco": {
+      "host": "",
+      "account_email": "",
+      "poll_interval_seconds": 60,
+      "node_locations": []
+    }
   }
 }
