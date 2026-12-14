@@ -10,5 +10,9 @@
       "name": "Backup NAS",
       "address": "192.168.1.101"
     }
-  ]
+  ],
+  "transfer_monitor": {
+    "enabled": false,
+    "port": 5514
+  }
 }
