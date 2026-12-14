@@ -93,6 +93,9 @@ pub struct TransferEvent {
     pub connection_type: Option<String>,
     #[serde(default)]
     pub location_confidence: Option<String>,
+    /// Deco mesh snapshot time used for an automatic floor estimate.
+    #[serde(default)]
+    pub location_observed_at: Option<String>,
     /// Имя ещё устанавливается в фоновой задаче.
     #[serde(default)]
     pub identity_pending: bool,
@@ -524,6 +527,7 @@ pub fn apply_deco_snapshot_to_event(
         wire_type: event.wire_type.clone(),
         connection_type: event.connection_type.clone(),
         location_confidence: event.location_confidence.clone(),
+        location_observed_at: event.location_observed_at.clone(),
     };
     if let Ok(ip) = event.source_ip.parse::<IpAddr>() {
         let identity_was_pending = event.identity_pending;
@@ -546,6 +550,7 @@ pub fn apply_identity(event: &mut TransferEvent, device_identity: &identity::Ide
     event.wire_type = device_identity.wire_type.clone();
     event.connection_type = device_identity.connection_type.clone();
     event.location_confidence = device_identity.location_confidence.clone();
+    event.location_observed_at = device_identity.location_observed_at.clone();
     event.identity_pending = false;
 }
 
@@ -601,6 +606,7 @@ pub fn parse_synology_smb_event(raw: &str, nas_ip: IpAddr) -> Option<TransferEve
         wire_type: None,
         connection_type: None,
         location_confidence: None,
+        location_observed_at: None,
         identity_pending: false,
         user: user.trim().to_string(),
         protocol: "SMB".into(),
@@ -762,6 +768,7 @@ mod tests {
             wire_type: None,
             connection_type: None,
             location_confidence: None,
+            location_observed_at: None,
         };
 
         apply_identity(&mut event, &device_identity);
