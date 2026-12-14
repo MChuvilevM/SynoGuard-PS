@@ -1,5 +1,6 @@
 mod bsl;
 mod dsm;
+mod transfer;
 
 use chrono::Local;
 use eframe::egui;
@@ -30,6 +31,8 @@ struct Config {
     nodes: Vec<Node>,
     #[serde(default = "default_dark_theme")]
     dark_theme: bool,
+    #[serde(default)]
+    transfer_monitor: transfer::Settings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +59,7 @@ impl Default for Config {
             timeout_seconds: default_timeout(),
             nodes: Vec::new(),
             dark_theme: true,
+            transfer_monitor: transfer::Settings::default(),
         }
     }
 }
@@ -80,6 +84,9 @@ impl Config {
         }
         if self.timeout_seconds == 0 {
             return Err("Таймаут должен быть больше нуля.".into());
+        }
+        if self.transfer_monitor.enabled && self.transfer_monitor.port == 0 {
+            return Err("TCP-порт журнала передач должен быть от 1 до 65535.".into());
         }
         let mut addresses = std::collections::HashSet::new();
         for node in &self.nodes {
@@ -734,6 +741,7 @@ fn start_monitor(initial: Config, tx: Sender<MonitorMessage>) -> Sender<Config> 
 enum Page {
     Dashboard,
     Servers,
+    Transfers,
     Events,
 }
 
@@ -760,6 +768,12 @@ struct SynoGuardApp {
     dsm_rx: Receiver<DsmMessage>,
     dsm_busy: bool,
     dsm_disks: Vec<DsmDiskView>,
+    transfer_tx: Sender<transfer::ListenerConfig>,
+    transfer_rx: Receiver<transfer::Message>,
+    transfer_events: VecDeque<transfer::TransferEvent>,
+    transfer_status: String,
+    transfer_port_input: String,
+    transfer_filter_input: String,
 }
 
 impl SynoGuardApp {
@@ -776,6 +790,13 @@ impl SynoGuardApp {
         };
         let config_tx = start_monitor(config.clone(), tx);
         let (dsm_tx, dsm_rx) = mpsc::channel();
+        let transfer_port_input = config.transfer_monitor.port.to_string();
+        let transfer_initial = transfer::ListenerConfig {
+            settings: config.transfer_monitor.clone(),
+            nas_addresses: config.nodes.iter().map(|node| node.address.clone()).collect(),
+        };
+        let (transfer_message_tx, transfer_rx) = mpsc::channel();
+        let transfer_tx = transfer::start_monitor(transfer_initial, transfer_message_tx);
         Self {
             interval_input: config.interval_seconds.to_string(),
             timeout_input: config.timeout_seconds.to_string(),
@@ -799,6 +820,12 @@ impl SynoGuardApp {
             dsm_rx,
             dsm_busy: false,
             dsm_disks: Vec::new(),
+            transfer_tx,
+            transfer_rx,
+            transfer_events: VecDeque::new(),
+            transfer_status: "Приём журнала передач выключен.".into(),
+            transfer_port_input,
+            transfer_filter_input: String::new(),
         }
     }
 
@@ -806,6 +833,10 @@ impl SynoGuardApp {
         match self.config.save(Path::new(CONFIG_FILE)) {
             Ok(()) => {
                 let _ = self.config_tx.send(self.config.clone());
+                let _ = self.transfer_tx.send(transfer::ListenerConfig {
+                    settings: self.config.transfer_monitor.clone(),
+                    nas_addresses: self.config.nodes.iter().map(|node| node.address.clone()).collect(),
+                });
                 self.error = None;
             }
             Err(err) => self.error = Some(err),
@@ -843,6 +874,17 @@ impl SynoGuardApp {
                     self.error = Some(format!("Проверка DSM не выполнена: {error}"));
                     self.notice = None;
                 }
+            }
+        }
+        while let Ok(message) = self.transfer_rx.try_recv() {
+            match message {
+                transfer::Message::Event(event) => {
+                    self.transfer_events.push_front(event);
+                    while self.transfer_events.len() > MAX_EVENTS {
+                        self.transfer_events.pop_back();
+                    }
+                }
+                transfer::Message::Status(status) => self.transfer_status = status,
             }
         }
         while let Ok(message) = self.rx.try_recv() {
@@ -956,6 +998,7 @@ impl eframe::App for SynoGuardApp {
                 for (label, page) in [
                     ("ОБЗОР", Page::Dashboard),
                     ("СЕРВЕРЫ", Page::Servers),
+                    ("ПЕРЕДАЧИ ДАННЫХ", Page::Transfers),
                     ("ЖУРНАЛ СОБЫТИЙ", Page::Events),
                 ] {
                     if ui.selectable_label(self.page == page, label).clicked() {
@@ -991,6 +1034,7 @@ impl eframe::App for SynoGuardApp {
                         match self.page {
                             Page::Dashboard => self.dashboard(ui),
                             Page::Servers => self.servers(ui),
+                            Page::Transfers => self.transfers(ui),
                             Page::Events => self.event_log(ui),
                         }
                     });
@@ -1370,6 +1414,192 @@ impl SynoGuardApp {
                     ui.end_row();
                 }
             });
+    }
+
+    fn transfers(&mut self, ui: &mut egui::Ui) {
+        ui.heading(egui::RichText::new("Мониторинг передач данных").size(27.0).strong());
+        ui.label(
+            egui::RichText::new("Журнал файловых операций Synology SMB · источник, пользователь и действия")
+                .color(egui::Color32::GRAY),
+        );
+        ui.add_space(10.0);
+
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("ПРИЁМ ЖУРНАЛА ОТ NAS").strong());
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.config.transfer_monitor.enabled,
+                        "Включить приём",
+                    );
+                    ui.label("TCP-порт");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.transfer_port_input)
+                            .desired_width(80.0),
+                    );
+                    if ui.button("Применить").clicked() {
+                        match self.transfer_port_input.trim().parse::<u16>() {
+                            Ok(port) if port > 0 => {
+                                self.config.transfer_monitor.port = port;
+                                self.persist();
+                                self.notice = Some("Настройки приёма журнала сохранены.".into());
+                            }
+                            _ => {
+                                self.error = Some(
+                                    "TCP-порт должен быть целым числом от 1 до 65535.".into(),
+                                );
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(&self.transfer_status)
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 170, 220)),
+                );
+                ui.separator();
+                ui.label("Разрешённые отправители — NAS, добавленные в разделе «Серверы».");
+                ui.label(
+                    egui::RichText::new(
+                        "На NAS включите SMB Transfer Log и настройте Log Center → Log Sending: IP этого компьютера, TCP, указанный порт, формат BSD (RFC 3164).",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            });
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.heading("События файловых операций");
+            ui.label(
+                egui::RichText::new(format!("В памяти: {} · всего хранится в JSONL-журнале", self.transfer_events.len()))
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Фильтр");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.transfer_filter_input)
+                    .hint_text("компьютер, IP, пользователь, путь или действие")
+                    .desired_width(360.0),
+            );
+        });
+        ui.separator();
+
+        if self.transfer_events.is_empty() {
+            ui.group(|ui| {
+                ui.label("Событий пока нет.");
+                ui.label(
+                    egui::RichText::new("После настройки пересылки SMB-журнала здесь появятся операции чтения, записи, создания, удаления и переименования.")
+                        .color(egui::Color32::GRAY),
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("transfer_events_grid")
+                        .striped(true)
+                        .num_columns(6)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            for heading in ["Время получения", "Компьютер", "IP клиента", "Пользователь", "Действие", "Размер"] {
+                                ui.strong(heading);
+                            }
+                            ui.end_row();
+
+                            for event in &self.transfer_events {
+                                let search = format!(
+                                    "{} {} {} {} {} {} {}",
+                                    event.source_host.as_deref().unwrap_or(""),
+                                    event.source_ip,
+                                    event.user,
+                                    event.operation,
+                                    event.path,
+                                    event.destination_path.as_deref().unwrap_or(""),
+                                    event.nas_address,
+                                )
+                                .to_lowercase();
+                                if !search.contains(&self.transfer_filter_input.to_lowercase()) {
+                                    continue;
+                                }
+
+                                ui.label(
+                                    egui::RichText::new(&event.received_at)
+                                        .small()
+                                        .monospace(),
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        event.source_host.as_deref().unwrap_or("Имя не определено"),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&event.protocol)
+                                            .small()
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(&event.source_ip)
+                                        .small()
+                                        .monospace(),
+                                );
+                                ui.label(&event.user);
+                                ui.label(transfer::operation_label(&event.operation));
+                                ui.label(transfer::format_size(
+                                    event.size_bytes,
+                                    &event.size_raw,
+                                ));
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.label("");
+                                ui.label("");
+                                ui.label("");
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&event.path)
+                                            .small()
+                                            .monospace(),
+                                    );
+                                    if let Some(destination) = event.destination_path.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(format!("→ {destination}"))
+                                                .small()
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(80, 170, 220)),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · NAS {}",
+                                            event.object_type, event.nas_address
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                    );
+                                    ui.collapsing("Исходная запись syslog", |ui| {
+                                        ui.monospace(&event.raw_message);
+                                    });
+                                });
+                                ui.label("");
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Полный журнал сохраняется в synoguard-transfers.jsonl. Отображаемый список ограничен {} последними событиями.",
+                MAX_EVENTS
+            ))
+            .small()
+            .color(egui::Color32::GRAY),
+        );
     }
 
     fn servers(&mut self, ui: &mut egui::Ui) {
