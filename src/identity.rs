@@ -243,7 +243,7 @@ pub fn apply_deco_snapshot(
     };
     let Some(node) = snapshot.nodes.iter().find(|node| {
         node.device_id.as_deref().is_some_and(|id| id == access_host)
-            || node.mac_address.eq_ignore_ascii_case(access_host)
+            || deco::normalize_mac(&node.mac_address) == deco::normalize_mac(access_host)
     }) else {
         return;
     };
