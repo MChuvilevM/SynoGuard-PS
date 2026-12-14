@@ -562,6 +562,148 @@ mod tests {
     }
 
     #[test]
+    fn maps_wifi_client_to_its_configured_deco_node_floor() {
+        let snapshot = crate::deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![crate::deco::DecoNode {
+                device_id: Some("node-2".into()),
+                mac_address: "AA:BB:CC:DD:EE:02".into(),
+                name: "Second floor".into(),
+                ip_address: "192.168.68.2".into(),
+                model: "Deco X10".into(),
+                hardware_version: "1.0".into(),
+                firmware_version: "1.4.0".into(),
+                role: "slave".into(),
+                online: true,
+                parent_device_id: Some("node-main".into()),
+            }],
+            clients: vec![crate::deco::DecoClient {
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: "192.168.68.44".into(),
+                name: "OFFICE-PC".into(),
+                online: true,
+                access_host: Some("node-2".into()),
+                wire_type: "wireless".into(),
+                connection_type: "band5".into(),
+                client_type: "pc".into(),
+                user_set_name: false,
+            }],
+        };
+        let locations = vec![crate::deco::DecoNodeLocation {
+            device_id: Some("node-2".into()),
+            mac_address: Some("AA-BB-CC-DD-EE-02".into()),
+            node_name: "Second floor".into(),
+            floor: "2-й этаж".into(),
+            room: Some("Коридор".into()),
+        }];
+        let mut identity = IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            hostname_source: Some("NetBIOS NBSTAT".into()),
+            mac_address: Some("00:11:22:33:44:55".into()),
+            ..IdentityInfo::default()
+        };
+
+        apply_deco_snapshot(
+            "192.168.68.44".parse().unwrap(),
+            &mut identity,
+            &snapshot,
+            &locations,
+        );
+
+        assert_eq!(identity.hostname.as_deref(), Some("OFFICE-PC"));
+        assert_eq!(identity.floor.as_deref(), Some("2-й этаж"));
+        assert_eq!(identity.room.as_deref(), Some("Коридор"));
+        assert_eq!(identity.deco_node_name.as_deref(), Some("Second floor"));
+        assert_eq!(identity.location_confidence.as_deref(), Some("Высокая"));
+    }
+
+    #[test]
+    fn deco_user_alias_does_not_replace_windows_hostname() {
+        let snapshot = crate::deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![crate::deco::DecoNode {
+                device_id: Some("node-main".into()),
+                mac_address: "AA:BB:CC:DD:EE:01".into(),
+                name: "Main".into(),
+                ip_address: "192.168.68.1".into(),
+                model: "Deco X10".into(),
+                hardware_version: "1.0".into(),
+                firmware_version: "1.4.0".into(),
+                role: "master".into(),
+                online: true,
+                parent_device_id: None,
+            }],
+            clients: vec![crate::deco::DecoClient {
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: "192.168.68.44".into(),
+                name: "Accounting PC".into(),
+                online: true,
+                access_host: Some("node-main".into()),
+                wire_type: "wired".into(),
+                connection_type: "wired".into(),
+                client_type: "pc".into(),
+                user_set_name: true,
+            }],
+        };
+        let mut identity = IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            hostname_source: Some("NetBIOS NBSTAT".into()),
+            mac_address: Some("00:11:22:33:44:55".into()),
+            ..IdentityInfo::default()
+        };
+
+        apply_deco_snapshot(
+            "192.168.68.44".parse().unwrap(),
+            &mut identity,
+            &snapshot,
+            &[],
+        );
+
+        assert_eq!(identity.hostname.as_deref(), Some("OFFICE-PC"));
+        assert_eq!(identity.device_alias.as_deref(), Some("Accounting PC"));
+        assert_eq!(identity.deco_node_name.as_deref(), Some("Main"));
+        assert_eq!(identity.location_confidence.as_deref(), None);
+    }
+
+    #[test]
+    fn refuses_deco_ip_match_when_nbstat_mac_conflicts() {
+        let snapshot = crate::deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![],
+            clients: vec![crate::deco::DecoClient {
+                mac_address: "00:11:22:33:44:66".into(),
+                ip_address: "192.168.68.44".into(),
+                name: "OTHER-PC".into(),
+                online: true,
+                access_host: None,
+                wire_type: "wireless".into(),
+                connection_type: "band5".into(),
+                client_type: "pc".into(),
+                user_set_name: false,
+            }],
+        };
+        let mut identity = IdentityInfo {
+            hostname: Some("OFFICE-PC".into()),
+            mac_address: Some("00:11:22:33:44:55".into()),
+            ..IdentityInfo::default()
+        };
+
+        apply_deco_snapshot(
+            "192.168.68.44".parse().unwrap(),
+            &mut identity,
+            &snapshot,
+            &[],
+        );
+
+        assert_eq!(identity.hostname.as_deref(), Some("OFFICE-PC"));
+        assert_eq!(identity.mac_address.as_deref(), Some("00:11:22:33:44:55"));
+        assert!(identity.deco_node_name.is_none());
+    }
+
+    #[test]
     fn manual_location_prefers_mac_over_hostname_and_ip() {
         let locations = vec![DeviceLocation {
             mac_address: Some("00-11-22-33-44-55".into()),
