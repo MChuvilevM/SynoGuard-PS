@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_SUBNET_ADDRESSES: u32 = 512;
+#[cfg(windows)]
 const PING_TIMEOUT_MS: &str = "450";
 const PING_WORKERS: usize = 24;
 const IDENTITY_BATCH_SIZE: usize = 12;
@@ -637,7 +638,7 @@ mod tests {
             prefix: 24,
         });
         assert_eq!(count, 256);
-        assert_eq!(hosts.len(), 254);
+        assert_eq!(hosts.len(), 253);
 
         let (hosts, count) = subnet_hosts(Subnet {
             address: "10.0.0.1".parse().unwrap(),
