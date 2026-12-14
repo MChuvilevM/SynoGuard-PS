@@ -515,17 +515,15 @@ mod tests {
     #[test]
     fn recognizes_all_known_deco_user_rename_flags() {
         for flag in ["usr_set", "name_usrset", "user_set_name_type"] {
-            let payload = json!({
-                "client_list": [{
-                    "mac": "00-11-22-33-44-55",
-                    "ip": "192.168.68.44",
-                    "name": BASE64.encode("Work PC"),
-                    "online": true,
-                    "access_host": "node-main",
-                    "wire_type": "wireless",
-                    flag: true
-                }]
-            });
+            let mut client = serde_json::Map::new();
+            client.insert("mac".into(), json!("00-11-22-33-44-55"));
+            client.insert("ip".into(), json!("192.168.68.44"));
+            client.insert("name".into(), json!(BASE64.encode("Work PC")));
+            client.insert("online".into(), json!(true));
+            client.insert("access_host".into(), json!("node-main"));
+            client.insert("wire_type".into(), json!("wireless"));
+            client.insert(flag.into(), json!(true));
+            let payload = json!({"client_list": [Value::Object(client)]});
             let parsed = parse_clients(&payload);
             assert_eq!(parsed.len(), 1);
             assert!(parsed[0].user_set_name, "flag {flag} should mark a user alias");
