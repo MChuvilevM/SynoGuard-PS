@@ -298,6 +298,11 @@ fn normalize_mac(value: &str) -> String {
         .collect()
 }
 
+/// Resolves a host name and MAC for local-network discovery.
+pub fn resolve_identity(ip: IpAddr) -> IdentityInfo {
+    resolve(ip)
+}
+
 fn resolve(ip: IpAddr) -> IdentityInfo {
     let mut identity = IdentityInfo::default();
 
