@@ -434,10 +434,23 @@ fn parse_clients(payload: &Value) -> Vec<DecoClient> {
             wire_type: read_string(client, "wire_type"),
             connection_type: read_string(client, "connection_type"),
             client_type: read_string(client, "client_type"),
-            user_set_name: client.get("name_usrset").and_then(Value::as_bool).unwrap_or(false)
-                || client.get("user_set_name_type").and_then(Value::as_bool).unwrap_or(false),
+            user_set_name: ["usr_set", "name_usrset", "user_set_name_type"]
+                .iter()
+                .any(|key| read_bool(client, key)),
         })
     }).collect()
+}
+
+fn read_bool(value: &Value, key: &str) -> bool {
+    match value.get(key) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_i64().is_some_and(|value| value != 0),
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        _ => false,
+    }
 }
 
 fn optional_string(value: &Value, key: &str) -> Option<String> {
@@ -497,6 +510,37 @@ mod tests {
         assert_eq!(parsed_clients[0].name, "OFFICE-PC");
         assert_eq!(parsed_clients[0].access_host.as_deref(), Some("node-2"));
         assert!(!parsed_clients[0].user_set_name);
+    }
+
+    #[test]
+    fn recognizes_all_known_deco_user_rename_flags() {
+        for flag in ["usr_set", "name_usrset", "user_set_name_type"] {
+            let payload = json!({
+                "client_list": [{
+                    "mac": "00-11-22-33-44-55",
+                    "ip": "192.168.68.44",
+                    "name": BASE64.encode("Work PC"),
+                    "online": true,
+                    "access_host": "node-main",
+                    "wire_type": "wireless",
+                    flag: true
+                }]
+            });
+            let parsed = parse_clients(&payload);
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed[0].user_set_name, "flag {flag} should mark a user alias");
+        }
+
+        let numeric_payload = json!({
+            "client_list": [{
+                "mac": "00-11-22-33-44-55",
+                "ip": "192.168.68.44",
+                "name": BASE64.encode("Work PC"),
+                "online": true,
+                "usr_set": 1
+            }]
+        });
+        assert!(parse_clients(&numeric_payload)[0].user_set_name);
     }
 
     #[test]
