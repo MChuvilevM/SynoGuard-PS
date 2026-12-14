@@ -1973,7 +1973,7 @@ impl SynoGuardApp {
 
                             for event in &self.transfer_events {
                                 let search = format!(
-                                    "{} {} {} {} {} {} {} {} {} {} {}",
+                                    "{} {} {} {} {} {} {} {} {} {} {} {}",
                                     event.source_host.as_deref().unwrap_or(""),
                                     event.device_alias.as_deref().unwrap_or(""),
                                     event.source_mac.as_deref().unwrap_or(""),
