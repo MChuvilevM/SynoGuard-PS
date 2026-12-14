@@ -1423,7 +1423,7 @@ impl SynoGuardApp {
                     } else {
                         egui::Color32::WHITE
                     })
-                    .stroke(egui::Stroke::new(1.0, color))
+                    .stroke(egui::Stroke::new(1.0_f32, color))
                     .corner_radius(egui::CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -1530,7 +1530,7 @@ impl SynoGuardApp {
                             egui::Color32::WHITE
                         })
                         .stroke(egui::Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if online {
                                 egui::Color32::from_rgb(0, 205, 145)
                             } else if state.is_some() {
@@ -2140,7 +2140,7 @@ impl SynoGuardApp {
                 egui::Color32::WHITE
             })
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 egui::Color32::from_rgb(65, 125, 175),
             ))
             .corner_radius(egui::CornerRadius::same(16))
