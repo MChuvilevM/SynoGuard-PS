@@ -475,9 +475,11 @@ pub fn apply_deco_snapshot_to_event(
         location_confidence: event.location_confidence.clone(),
     };
     if let Ok(ip) = event.source_ip.parse::<IpAddr>() {
+        let identity_was_pending = event.identity_pending;
         identity::apply_deco_snapshot(ip, &mut resolved, snapshot, node_locations);
         identity::apply_locations(ip, &mut resolved, device_locations);
         apply_identity(event, &resolved);
+        event.identity_pending = identity_was_pending && event.source_host.is_none();
     }
 }
 
