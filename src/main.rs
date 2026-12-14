@@ -1961,6 +1961,7 @@ mod tests {
             interval_seconds: 5,
             timeout_seconds: 2,
             dark_theme: true,
+            transfer_monitor: transfer::Settings::default(),
             nodes: vec![Node {
                 name: "NAS".into(),
                 address: "192.168.1.10".into(),
@@ -2000,6 +2001,7 @@ mod tests {
             interval_seconds: 5,
             timeout_seconds: 2,
             dark_theme: true,
+            transfer_monitor: transfer::Settings::default(),
             nodes: vec![
                 Node {
                     name: "NAS".into(),
