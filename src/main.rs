@@ -772,7 +772,7 @@ struct SynoGuardApp {
     transfer_tx: Sender<transfer::ListenerConfig>,
     transfer_rx: Receiver<transfer::Message>,
     transfer_events: VecDeque<transfer::TransferEvent>,
-    resolved_identities: HashMap<String, identity::IdentityInfo>,
+    resolved_identities: HashMap<String, (Instant, identity::IdentityInfo)>,
     transfer_status: String,
     transfer_port_input: String,
     transfer_filter_input: String,
@@ -883,8 +883,10 @@ impl SynoGuardApp {
             match message {
                 transfer::Message::Event(mut event) => {
                     if event.identity_pending {
-                        if let Some(identity) = self.resolved_identities.get(&event.source_ip) {
-                            transfer::apply_identity(&mut event, identity);
+                        if let Some((resolved_at, identity)) = self.resolved_identities.get(&event.source_ip) {
+                            if resolved_at.elapsed() <= Duration::from_secs(5) {
+                                transfer::apply_identity(&mut event, identity);
+                            }
                         }
                     }
                     self.transfer_events.push_front(event);
@@ -898,7 +900,9 @@ impl SynoGuardApp {
                             transfer::apply_identity(event, &identity);
                         }
                     }
-                    self.resolved_identities.insert(source_ip, identity);
+                    self.resolved_identities.insert(source_ip, (Instant::now(), identity));
+                    self.resolved_identities
+                        .retain(|_, (resolved_at, _)| resolved_at.elapsed() < Duration::from_secs(5));
                 }
                 transfer::Message::Status(status) => self.transfer_status = status,
             }
