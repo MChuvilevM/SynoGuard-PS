@@ -12,7 +12,10 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, RwLock,
+    },
     thread,
     time::Duration,
 };
@@ -121,14 +124,66 @@ pub fn start_monitor(initial: ListenerConfig, tx: Sender<Message>) -> Sender<Lis
     config_tx
 }
 
+#[derive(Clone)]
+struct IdentityMappings {
+    device_locations: Vec<identity::DeviceLocation>,
+    deco_node_locations: Vec<deco::DecoNodeLocation>,
+}
+
+#[derive(Clone)]
+struct LiveIdentityContext {
+    snapshot: Arc<RwLock<Option<deco::Snapshot>>>,
+    mappings: Arc<RwLock<IdentityMappings>>,
+}
+
+impl LiveIdentityContext {
+    fn new(config: &ListenerConfig) -> Self {
+        Self {
+            snapshot: Arc::new(RwLock::new(config.deco_snapshot.clone())),
+            mappings: Arc::new(RwLock::new(IdentityMappings {
+                device_locations: config.settings.device_locations.clone(),
+                deco_node_locations: config.settings.deco.node_locations.clone(),
+            })),
+        }
+    }
+
+    fn update(&self, config: &ListenerConfig) {
+        if let Ok(mut snapshot) = self.snapshot.write() {
+            *snapshot = config.deco_snapshot.clone();
+        }
+        if let Ok(mut mappings) = self.mappings.write() {
+            *mappings = IdentityMappings {
+                device_locations: config.settings.device_locations.clone(),
+                deco_node_locations: config.settings.deco.node_locations.clone(),
+            };
+        }
+    }
+
+    fn current(&self) -> (Option<deco::Snapshot>, IdentityMappings) {
+        let snapshot = self.snapshot.read().ok().and_then(|value| value.clone());
+        let mappings = self
+            .mappings
+            .read()
+            .ok()
+            .map(|value| value.clone())
+            .unwrap_or_else(|| IdentityMappings {
+                device_locations: Vec::new(),
+                deco_node_locations: Vec::new(),
+            });
+        (snapshot, mappings)
+    }
+}
+
 fn monitor_loop(
     mut config: ListenerConfig,
     config_rx: Receiver<ListenerConfig>,
     tx: Sender<Message>,
 ) {
     let (identity_resolver, identity_rx) = identity::Resolver::start();
+    let live_identity = LiveIdentityContext::new(&config);
 
     loop {
+        live_identity.update(&config);
         drain_identity_resolutions(
             &identity_rx,
             &config.settings.device_locations,
@@ -215,12 +270,12 @@ fn monitor_loop(
             while let Ok(updated) = config_rx.try_recv() {
                 config = updated;
             }
+            live_identity.update(&config);
             if config.settings != active_config.settings
                 || config.nas_addresses != active_config.nas_addresses
             {
                 break;
             }
-            active_config.deco_snapshot = config.deco_snapshot.clone();
 
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -228,19 +283,9 @@ fn monitor_loop(
                         let sender = tx.clone();
                         let nas_ip = peer.ip();
                         let resolver = identity_resolver.clone();
-                        let locations = active_config.settings.device_locations.clone();
-                        let node_locations = active_config.settings.deco.node_locations.clone();
-                        let deco_snapshot = active_config.deco_snapshot.clone();
+                        let live_identity = live_identity.clone();
                         thread::spawn(move || {
-                            handle_connection(
-                                stream,
-                                nas_ip,
-                                sender,
-                                resolver,
-                                locations,
-                                node_locations,
-                                deco_snapshot,
-                            )
+                            handle_connection(stream, nas_ip, sender, resolver, live_identity)
                         });
                     }
                     // Неизвестные отправители игнорируются без сохранения их данных.
@@ -340,9 +385,7 @@ fn handle_connection(
     nas_ip: IpAddr,
     tx: Sender<Message>,
     resolver: identity::Resolver,
-    locations: Vec<identity::DeviceLocation>,
-    node_locations: Vec<deco::DecoNodeLocation>,
-    deco_snapshot: Option<deco::Snapshot>,
+    live_identity: LiveIdentityContext,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut pending = Vec::new();
@@ -352,17 +395,13 @@ fn handle_connection(
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if !pending.is_empty() {
-                    process_line(
-                        &pending, nas_ip, &tx, &resolver, &locations,
-                        &node_locations, deco_snapshot.as_ref(),
-                    );
+                    process_live_line(&pending, nas_ip, &tx, &resolver, &live_identity);
                 }
                 break;
             }
             Ok(read) => {
                 pending.extend_from_slice(&chunk[..read]);
                 if pending.len() > MAX_SYSLOG_MESSAGE {
-                    // Защита от неограниченного накопления повреждённого сообщения.
                     pending.clear();
                     let _ = tx.send(Message::Status(
                         "Пропущено syslog-сообщение превышающее 64 КиБ.".into(),
@@ -372,10 +411,7 @@ fn handle_connection(
 
                 while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = pending.drain(..=newline).collect();
-                    process_line(
-                        &line, nas_ip, &tx, &resolver, &locations,
-                        &node_locations, deco_snapshot.as_ref(),
-                    );
+                    process_live_line(&line, nas_ip, &tx, &resolver, &live_identity);
                 }
             }
             Err(error)
@@ -388,20 +424,31 @@ fn handle_connection(
             }
             Err(_) => {
                 if !pending.is_empty() {
-                    process_line(
-                        &pending,
-                        nas_ip,
-                        &tx,
-                        &resolver,
-                        &locations,
-                        &node_locations,
-                        deco_snapshot.as_ref(),
-                    );
+                    process_live_line(&pending, nas_ip, &tx, &resolver, &live_identity);
                 }
                 break;
             }
         }
     }
+}
+
+fn process_live_line(
+    line: &[u8],
+    nas_ip: IpAddr,
+    tx: &Sender<Message>,
+    resolver: &identity::Resolver,
+    live_identity: &LiveIdentityContext,
+) {
+    let (snapshot, mappings) = live_identity.current();
+    process_line(
+        line,
+        nas_ip,
+        tx,
+        resolver,
+        &mappings.device_locations,
+        &mappings.deco_node_locations,
+        snapshot.as_ref(),
+    );
 }
 
 fn process_line(
