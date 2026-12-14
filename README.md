@@ -1,4 +1,4 @@
-# SynoGuard 2.0
+# SynoGuard 2.0 [![OpenYellow](https://openyellow.openintegrations.dev/data/badges/1221664127.svg)](https://openyellow.org/grid?filter=top&repo=1221664127)
 
 Настольное приложение для мониторинга устройств Synology NAS.
 
