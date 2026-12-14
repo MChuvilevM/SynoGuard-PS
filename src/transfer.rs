@@ -271,9 +271,7 @@ fn monitor_loop(
                 config = updated;
             }
             live_identity.update(&config);
-            if config.settings != active_config.settings
-                || config.nas_addresses != active_config.nas_addresses
-            {
+            if listener_binding_changed(&active_config, &config) {
                 break;
             }
 
@@ -364,6 +362,12 @@ fn append_identity_snapshot(
         .map_err(|error| error.to_string())?;
     writeln!(file, "{json}").map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())
+}
+
+fn listener_binding_changed(active: &ListenerConfig, next: &ListenerConfig) -> bool {
+    active.settings.enabled != next.settings.enabled
+        || active.settings.port != next.settings.port
+        || active.nas_addresses != next.nas_addresses
 }
 
 fn resolve_nas_addresses(addresses: &[String]) -> HashSet<IpAddr> {
@@ -662,6 +666,37 @@ pub fn operation_label(operation: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_and_deco_updates_do_not_restart_syslog_listener() {
+        let mut active = ListenerConfig {
+            settings: Settings::default(),
+            nas_addresses: vec!["192.168.1.20".into()],
+            deco_snapshot: None,
+        };
+        let mut updated = active.clone();
+        updated.settings.device_locations.push(identity::DeviceLocation {
+            mac_address: Some("00:11:22:33:44:55".into()),
+            ip_address: None,
+            hostname: None,
+            floor: "2-й этаж".into(),
+            room: None,
+        });
+        updated.deco_snapshot = Some(deco::Snapshot {
+            captured_at: "2026-12-14T10:00:00Z".into(),
+            main_deco_ip: "192.168.68.1".into(),
+            nodes: vec![],
+            clients: vec![],
+        });
+
+        assert!(!listener_binding_changed(&active, &updated));
+
+        updated.settings.port += 1;
+        assert!(listener_binding_changed(&active, &updated));
+        active = updated.clone();
+        updated.nas_addresses.push("192.168.1.21".into());
+        assert!(listener_binding_changed(&active, &updated));
+    }
 
     #[test]
     fn parses_synology_smb_transfer_event() {
