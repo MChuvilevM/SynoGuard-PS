@@ -204,7 +204,13 @@ fn monitor_loop(
         let mut active_config = config.clone();
 
         loop {
-            drain_identity_resolutions(&identity_rx, &config.settings.device_locations, &tx);
+            drain_identity_resolutions(
+                &identity_rx,
+                &config.settings.device_locations,
+                &config.settings.deco.node_locations,
+                config.deco_snapshot.as_ref(),
+                &tx,
+            );
 
             while let Ok(updated) = config_rx.try_recv() {
                 config = updated;
@@ -382,7 +388,15 @@ fn handle_connection(
             }
             Err(_) => {
                 if !pending.is_empty() {
-                    process_line(&pending, nas_ip, &tx, &resolver, &locations);
+                    process_line(
+                        &pending,
+                        nas_ip,
+                        &tx,
+                        &resolver,
+                        &locations,
+                        &node_locations,
+                        deco_snapshot.as_ref(),
+                    );
                 }
                 break;
             }
