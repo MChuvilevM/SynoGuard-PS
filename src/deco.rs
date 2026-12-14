@@ -534,11 +534,13 @@ mod tests {
                 "mac": "00-11-22-33-44-55",
                 "ip": "192.168.68.44",
                 "name": BASE64.encode("Work PC"),
-                "online": true,
+                "online": 1,
                 "usr_set": 1
             }]
         });
-        assert!(parse_clients(&numeric_payload)[0].user_set_name);
+        let parsed = parse_clients(&numeric_payload);
+        assert!(parsed[0].user_set_name);
+        assert!(parsed[0].online);
     }
 
     #[test]
