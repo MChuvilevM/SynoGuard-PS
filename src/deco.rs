@@ -144,6 +144,7 @@ pub fn fetch_snapshot(host: &str, username: &str, password: &str) -> Result<Snap
 
     let client = reqwest::blocking::Client::builder()
         .danger_accept_invalid_certs(true)
+        .cookie_store(true)
         .no_proxy()
         .timeout(REQUEST_TIMEOUT)
         .build()
